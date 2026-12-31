@@ -774,10 +774,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SubsImmEqualSetsZC) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);  // no borrow
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);  // no borrow
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 // SUBS producing N=1, C=0 (borrow: smaller minus larger).
@@ -789,10 +789,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SubsImmBorrowSetsNC) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0xFFFFFFFFFFFFFFFBULL});  // -5
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);  // ARM borrow -> C=0
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);  // ARM borrow -> C=0
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 // SUBS signed overflow: INT64_MIN - 1 overflows -> V=1.
@@ -804,10 +804,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SubsImmSignedOverflow) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x7FFFFFFFFFFFFFFFULL});  // INT64_MAX
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagOverflow);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);  // no unsigned borrow
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagVMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);  // no unsigned borrow
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
 }
 
 // ADDS producing C=1 (unsigned carry-out).
@@ -819,10 +819,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AddsImmCarryOut) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 // ADDS producing V=1 (signed overflow): INT64_MAX + 1.
@@ -834,10 +834,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AddsImmSignedOverflow) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x8000000000000000ULL});  // INT64_MIN
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagOverflow);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagVMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
 }
 
 // 32-bit SUBS (W form): borrow case with zero-extended result.
@@ -849,9 +849,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SubsImmW32) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0xFFFFFFFFULL});  // W-result zero-extended
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
 }
 
 // 32-bit ADDS (W form): carry-out at the 32-bit boundary, Z=1.
@@ -863,10 +863,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AddsImmW32CarryOut) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 TEST_F(Arm64HeavyOptimizerFrontendTest, CmnImmPreservesNZCVAtWrapAndOverflow) {
@@ -884,10 +884,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmnImmPreservesNZCVAtWrapAndOverflow) {
         ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(code) + sizeof(code)));
         const auto result = (x + k) & mask;
         EXPECT_EQ(state_.cpu.x[1], x | ~mask);
-        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagNegative), bool(result & sign));
-        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagZero), result == 0);
-        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagCarry), result < x);
-        EXPECT_EQ(bool(state_.cpu.flags & CPUState::kFlagOverflow), x < sign && result >= sign);
+        EXPECT_EQ(bool(state_.cpu.flags & kFlagNMask), bool(result & sign));
+        EXPECT_EQ(bool(state_.cpu.flags & kFlagZMask), result == 0);
+        EXPECT_EQ(bool(state_.cpu.flags & kFlagCMask), result < x);
+        EXPECT_EQ(bool(state_.cpu.flags & kFlagVMask), x < sign && result >= sign);
       }
     }
   }
@@ -903,8 +903,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CmpImmDiscardsResult) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0xDEADBEEFCAFEF00DULL});  // untouched
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
 }
 
 // SUBS shifted register: X0 = X1 - (X2 << 4), flags set.
@@ -917,8 +917,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SubsRegShifted) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
 }
 
 // SUBS register (no shift): borrow case.
@@ -931,8 +931,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SubsRegBorrow) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0xFFFFFFFFFFFFFFF9ULL});  // -7
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);
 }
 
 // ADDS register (no shift): carry-out and overflow.
@@ -945,10 +945,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AddsRegCarryAndOverflow) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagOverflow);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagVMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
 }
 
 // 32-bit SUBS register: equal operands -> Z=1, C=1, zero-extended result.
@@ -960,8 +960,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, SubsRegW32Equal) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});  // upper 32 cleared
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
 }
 
 // 32-bit ADDS register: carry-out at 32-bit boundary.
@@ -973,8 +973,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AddsRegW32CarryOut) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
 }
 
 // ADDS extended register: X0 = X1 + ((X2 & 0xFF) << 2), flags set.
@@ -987,10 +987,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AddsExtendedUxtb) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x1000 + (0x80 << 2)});
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 // ANDS producing Z=1 (result zero), and C==0 && V==0 always for AND.
@@ -1003,10 +1003,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AndsRegZeroSetsZ) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);     // AND clears C
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);  // AND clears V
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);     // AND clears C
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);  // AND clears V
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
 }
 
 // ANDS producing N=1 (MSB set), and C==0 && V==0.
@@ -1019,10 +1019,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AndsRegNegativeSetsN) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x8000000000000000ULL});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 // ANDS logical immediate: Z=1, and C==0 && V==0.
@@ -1034,9 +1034,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AndsImmZeroSetsZ) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 // TST (ANDS to XZR): flags set, result discarded.
@@ -1049,7 +1049,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, TstImmDiscardsResult) {
   GuestAddr stop_pc = ToGuestAddr(code) + sizeof(code);
   ASSERT_TRUE(RunOneInstruction(&state_, stop_pc));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0x1234567890ABCDEFULL});  // untouched
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
 }
 
 // ADC/SBC (add/subtract with carry) bails: needs the carry-in from cpu.flags.
@@ -1058,13 +1058,13 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, TstImmDiscardsResult) {
 TEST_F(Arm64HeavyOptimizerFrontendTest, AdcSbcCarryIn) {
   // ADC X0, X1, X2 with carry-in=1: 5 + 10 + 1 = 16 (ADC does not set flags).
   static const uint32_t adc[] = {0x9A020020u};  // ADC X0, X1, X2
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 10;
   state_.cpu.insn_addr = ToGuestAddr(adc);
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(adc) + sizeof(adc)));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{16});
-  EXPECT_EQ(state_.cpu.flags, uint16_t{CPUState::kFlagCarry});  // unchanged
+  EXPECT_EQ(state_.cpu.flags, uint16_t{kFlagCMask});  // unchanged
 
   // ADC with carry-in=0: 5 + 10 + 0 = 15.
   state_.cpu.flags = 0;
@@ -1076,7 +1076,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AdcSbcCarryIn) {
 
   // SBC X0, X1, X2 with carry-in=1: 100 - 30 - (1-1) = 70.
   static const uint32_t sbc[] = {0xDA020020u};  // SBC X0, X1, X2
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 100;
   state_.cpu.x[2] = 30;
   state_.cpu.insn_addr = ToGuestAddr(sbc);
@@ -1097,66 +1097,66 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, AdcSbcCarryIn) {
 TEST_F(Arm64HeavyOptimizerFrontendTest, AdcsSaturatedCarryOut) {
   static const uint32_t adcs[] = {0xBA020020u};  // ADCS X0, X1, X2
   // carry-in=1, x1=5, x2=all-ones -> x0=5, carry-out=1, Z=0.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 0xFFFFFFFFFFFFFFFFULL;
   state_.cpu.insn_addr = ToGuestAddr(adcs);
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(adcs) + sizeof(adcs)));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{5});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry) << "carry-out lost";
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask) << "carry-out lost";
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
 
   // carry-in=1, x1=0, x2=all-ones -> x0=0, carry-out=1, Z=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 0;
   state_.cpu.x[2] = 0xFFFFFFFFFFFFFFFFULL;
   state_.cpu.insn_addr = ToGuestAddr(adcs);
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(adcs) + sizeof(adcs)));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
 }
 
 // SBCS flags: ARM carry = "no borrow" (inverted from x86 CF).
 TEST_F(Arm64HeavyOptimizerFrontendTest, SbcsBorrowFlags) {
   static const uint32_t sbcs[] = {0xFA020020u};  // SBCS X0, X1, X2
   // carry-in=1, no borrow: 100 - 30 = 70, ARM C=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 100;
   state_.cpu.x[2] = 30;
   state_.cpu.insn_addr = ToGuestAddr(sbcs);
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(sbcs) + sizeof(sbcs)));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{70});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);  // no borrow -> C=1
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);  // no borrow -> C=1
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
 
   // carry-in=1, borrow: 30 - 100 = -70, ARM C=0, N=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 30;
   state_.cpu.x[2] = 100;
   state_.cpu.insn_addr = ToGuestAddr(sbcs);
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(sbcs) + sizeof(sbcs)));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{0xFFFFFFFFFFFFFFBAULL});  // -70
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);  // borrow -> C=0
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);  // borrow -> C=0
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
 }
 
 // 32-bit ADCS (W form) zero-extends the result, and NGC (SBC with rn=XZR).
 TEST_F(Arm64HeavyOptimizerFrontendTest, Adcs32AndNgc) {
   // ADCS W0, W1, W2: carry-in=1, w1=5, w2=0xFFFFFFFF -> w0=5 (wraps), C=1.
   static const uint32_t adcs32[] = {0x3A020020u};  // ADCS W0, W1, W2
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 0xFFFFFFFFULL;
   state_.cpu.x[0] = 0xDEADBEEFDEADBEEFULL;
   state_.cpu.insn_addr = ToGuestAddr(adcs32);
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(adcs32) + sizeof(adcs32)));
   EXPECT_EQ(state_.cpu.x[0], uint64_t{5});  // upper 32 zero-extended
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
 
   // NGC X0, X2 = SBC X0, XZR, X2. carry-in=1: 0 - 5 - 0 = -5.
   static const uint32_t ngc[] = {0xDA0203E0u};  // NGC X0, X2
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[2] = 5;
   state_.cpu.insn_addr = ToGuestAddr(ngc);
   ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(ngc) + sizeof(ngc)));
@@ -2091,8 +2091,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, MultiFlagSetterRegionExecutes) {
   TestingRunGeneratedCode(&state_, exec.get(), end_pc);
   EXPECT_EQ(state_.cpu.x[0], uint64_t{7});
   EXPECT_EQ(state_.cpu.x[1], uint64_t{0});
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
 }
 
 // A non-MoveWide instruction must bail out of the optimizing frontend (the
@@ -2383,8 +2383,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondAllConditionsAllFlags) {
       bool fn = nzcv & 8, fz = nzcv & 4, fc = nzcv & 2, fv = nzcv & 1;
       state_.cpu.x[9] = 0;
       state_.cpu.x[10] = 0;
-      state_.cpu.flags = (fn ? CPUState::kFlagNegative : 0) | (fz ? CPUState::kFlagZero : 0) |
-                         (fc ? CPUState::kFlagCarry : 0) | (fv ? CPUState::kFlagOverflow : 0);
+      state_.cpu.flags = (fn ? kFlagNMask : 0) | (fz ? kFlagZMask : 0) |
+                         (fc ? kFlagCMask : 0) | (fv ? kFlagVMask : 0);
       state_.cpu.insn_addr = ToGuestAddr(code);
       TestingRunGeneratedCode(&state_, exec.get(), end_pc);
       bool taken = state_.cpu.x[9] == 0;
@@ -2429,8 +2429,8 @@ uint16_t ExpectedNZCV(const FlagSetterCase& setter, uint64_t a, uint64_t b) {
       result = a & b;
       break;
   }
-  return ((result & sign) ? CPUState::kFlagNegative : 0) | (result == 0 ? CPUState::kFlagZero : 0) |
-         (c ? CPUState::kFlagCarry : 0) | (v ? CPUState::kFlagOverflow : 0);
+  return ((result & sign) ? kFlagNMask : 0) | (result == 0 ? kFlagZMask : 0) |
+         (c ? kFlagCMask : 0) | (v ? kFlagVMask : 0);
 }
 
 TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondOnSetterHostFlags) {
@@ -2479,10 +2479,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondOnSetterHostFlags) {
           bool taken = state_.cpu.x[9] == 0;
           EXPECT_EQ(taken,
                     ArmConditionHolds(cond,
-                                      nzcv & CPUState::kFlagNegative,
-                                      nzcv & CPUState::kFlagZero,
-                                      nzcv & CPUState::kFlagCarry,
-                                      nzcv & CPUState::kFlagOverflow))
+                                      nzcv & kFlagNMask,
+                                      nzcv & kFlagZMask,
+                                      nzcv & kFlagCMask,
+                                      nzcv & kFlagVMask))
               << "insn=" << std::hex << setter.insn << " cond=" << int{cond} << " a=" << a
               << " b=" << b;
           EXPECT_EQ(state_.cpu.x[10], 2u);
@@ -2513,7 +2513,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedCompareNZCVRequiresProvenBound) 
       const MachineInsn* rhs = nullptr;
       for (auto* insn : bb->insn_list()) {
         if (insn->opcode() == kMachineOpMovlRegImm &&
-            x86_64::AsMachineInsnX86_64(insn)->imm() == CPUState::kFlagNegative) {
+            x86_64::AsMachineInsnX86_64(insn)->imm() == kFlagNMask) {
           ++folded;
         }
         if (local &&
@@ -2589,10 +2589,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, UnsignedCompareNZCVDirectEntries) {
     state_.cpu.x[1] = UINT64_MAX;
     state_.cpu.x[2] = 0;
     state_.cpu.x[9] = 0;
-    state_.cpu.flags = CPUState::kFlagOverflow;
+    state_.cpu.flags = kFlagVMask;
     ASSERT_EQ(RunRegion(&state_, code, end), end);
     EXPECT_EQ(state_.cpu.x[9], 0u);
-    EXPECT_EQ(state_.cpu.flags, offset == 8 ? 0 : static_cast<int>(CPUState::kFlagOverflow));
+    EXPECT_EQ(state_.cpu.flags, offset == 8 ? 0 : static_cast<int>(kFlagVMask));
   }
 }
 
@@ -2620,7 +2620,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, BranchCondAfterIndependentArithmetic) {
     EXPECT_EQ(state_.cpu.x[3], 31u);
     EXPECT_EQ(state_.cpu.x[6], b == 0 ? 1u : 0u);
     EXPECT_EQ(state_.cpu.flags,
-              b == 0 ? CPUState::kFlagZero | CPUState::kFlagCarry : CPUState::kFlagNegative);
+              b == 0 ? kFlagZMask | kFlagCMask : kFlagNMask);
   }
 }
 
@@ -4201,7 +4201,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ReverseTaggedLinksKeepsOriginalPointers)
   links[2] = 0;
   state_.cpu.x[0] = first;
   state_.cpu.x[2] = 0;
-  state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagNegative;
+  state_.cpu.flags = kFlagCMask | kFlagNMask;
   const GuestAddr end = ToGuestAddr(code) + sizeof(code);
   ASSERT_EQ(RunRegion(&state_, code, end), end);
   EXPECT_EQ(links[0], 0u);
@@ -4210,7 +4210,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, ReverseTaggedLinksKeepsOriginalPointers)
   EXPECT_EQ(state_.cpu.x[0], 0u);
   EXPECT_EQ(state_.cpu.x[1], third);
   EXPECT_EQ(state_.cpu.x[2], third);
-  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagNegative);
+  EXPECT_EQ(state_.cpu.flags, kFlagCMask | kFlagNMask);
 }
 
 // A multi-instruction region exercising GenCode's CheckMachineIR: LDR; ADD; then
@@ -4324,10 +4324,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CsincReadsWritebackAndPreservesNZCV) {
                                                                       : a & b;
           const uint16_t nzcv = ExpectedNZCV(setter, a, b);
           const bool take = ArmConditionHolds(cond,
-                                              nzcv & CPUState::kFlagNegative,
-                                              nzcv & CPUState::kFlagZero,
-                                              nzcv & CPUState::kFlagCarry,
-                                              nzcv & CPUState::kFlagOverflow);
+                                              nzcv & kFlagNMask,
+                                              nzcv & kFlagZMask,
+                                              nzcv & kFlagCMask,
+                                              nzcv & kFlagVMask);
           EXPECT_EQ(state_.cpu.x[2], (take ? state_.cpu.x[3] : result + 1) & mask);
           EXPECT_EQ(state_.cpu.flags, nzcv);
         }
@@ -4346,11 +4346,11 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CsetDirectEntryUsesIncomingFlags) {
   for (uint64_t x : {0u, 1u, 256u}) {
     state_.cpu.x[0] = x;
     state_.cpu.x[1] = 42;
-    state_.cpu.flags = CPUState::kFlagCarry;
+    state_.cpu.flags = kFlagCMask;
     ASSERT_EQ(RunRegion(&state_, code, end), end);
     EXPECT_EQ(state_.cpu.x[1], x == 0 ? 42 : (x & 255));
     EXPECT_EQ(state_.cpu.x[3], x == 256 ? 1u : 0u);
-    const uint16_t nzcv = x == 0 ? CPUState::kFlagCarry : x == 256 ? CPUState::kFlagZero : 0;
+    const uint16_t nzcv = x == 0 ? kFlagCMask : x == 256 ? kFlagZMask : 0;
     EXPECT_EQ(state_.cpu.flags, nzcv);
   }
 }
@@ -4373,8 +4373,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CselPreservesTstAndCmpFlags) {
     EXPECT_EQ(state_.cpu.x[4], x > 1 ? 11u : 22u);
     EXPECT_EQ(state_.cpu.x[5], x >= 1 ? 11u : 22u);
     EXPECT_EQ(state_.cpu.flags,
-              (x == 0 ? CPUState::kFlagNegative : CPUState::kFlagCarry) |
-                  (x == 1 ? CPUState::kFlagZero : 0));
+              (x == 0 ? kFlagNMask : kFlagCMask) |
+                  (x == 1 ? kFlagZMask : 0));
   }
 }
 
@@ -4385,11 +4385,11 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, JumpDirectlyToCselUsesSavedFlags) {
     state_.cpu.x[0] = x;
     state_.cpu.x[1] = 11;
     state_.cpu.x[2] = 22;
-    state_.cpu.flags = CPUState::kFlagNegative;
+    state_.cpu.flags = kFlagNMask;
     ASSERT_EQ(RunRegion(&state_, code, end_pc), end_pc);
     EXPECT_EQ(state_.cpu.x[3], x == 0 ? 22u : 11u);
     EXPECT_EQ(state_.cpu.flags,
-              x == 0 ? CPUState::kFlagNegative : CPUState::kFlagZero | CPUState::kFlagCarry);
+              x == 0 ? kFlagNMask : kFlagZMask | kFlagCMask);
   }
 }
 
@@ -4405,11 +4405,11 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, JumpToNopsAndCselShareSplitPoint) {
     state_.cpu.x[2] = 1;
     state_.cpu.x[4] = 11;
     state_.cpu.x[5] = 22;
-    state_.cpu.flags = CPUState::kFlagNegative;
+    state_.cpu.flags = kFlagNMask;
     ASSERT_EQ(RunRegion(&state_, code, end_pc), end_pc);
     EXPECT_EQ(state_.cpu.x[3], path == 2 ? 11u : 22u);
     EXPECT_EQ(state_.cpu.flags,
-              path == 2 ? CPUState::kFlagZero | CPUState::kFlagCarry : CPUState::kFlagNegative);
+              path == 2 ? kFlagZMask | kFlagCMask : kFlagNMask);
   }
 }
 
@@ -4445,8 +4445,8 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CselFamilyAllConditionsAllFlags) {
       SCOPED_TRACE(::testing::Message() << "cond=" << int{cond} << " nzcv=" << int{nzcv});
       bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
       bool take = cond >= kCondAL || ArmConditionHolds(cond, n, z, c, v);
-      uint16_t flags = (n ? CPUState::kFlagNegative : 0) | (z ? CPUState::kFlagZero : 0) |
-                       (c ? CPUState::kFlagCarry : 0) | (v ? CPUState::kFlagOverflow : 0);
+      uint16_t flags = (n ? kFlagNMask : 0) | (z ? kFlagZMask : 0) |
+                       (c ? kFlagCMask : 0) | (v ? kFlagVMask : 0);
       state_.cpu.flags = flags;
       state_.cpu.x[1] = a;
       state_.cpu.x[2] = b;
@@ -4619,10 +4619,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CcmpConditionMetRealCompare) {
   GuestAddr landed = RunRegion(&state_, code, end_pc, &ok);
   ASSERT_TRUE(ok);
   EXPECT_EQ(landed, end_pc);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);    // 5 - 5 == 0
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);   // no borrow
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);    // 5 - 5 == 0
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);   // no borrow
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 // CCMP condition NOT met: NE fails after Z=1, so NZCV = the nzcv immediate.
@@ -4639,10 +4639,10 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CcmpConditionNotMetUsesImmediate) {
   GuestAddr landed = RunRegion(&state_, code, end_pc, &ok);
   ASSERT_TRUE(ok);
   EXPECT_EQ(landed, end_pc);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);     // bit2 of nzcv
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);    // bit1 of nzcv
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);  // bit3 clear
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);  // bit0 clear
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);     // bit2 of nzcv
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);    // bit1 of nzcv
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);  // bit3 clear
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);  // bit0 clear
 }
 
 // CCMN condition met: CMN adds rn+rm. X0=INT64_MIN, X1=INT64_MIN -> overflow.
@@ -4659,9 +4659,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, CcmnConditionMetRealCompare) {
   GuestAddr landed = RunRegion(&state_, code, end_pc, &ok);
   ASSERT_TRUE(ok);
   EXPECT_EQ(landed, end_pc);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagOverflow);   // signed overflow
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);      // unsigned carry out
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);       // sum is 0
+  EXPECT_TRUE(state_.cpu.flags & kFlagVMask);   // signed overflow
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);      // unsigned carry out
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);       // sum is 0
 }
 
 //
@@ -8577,10 +8577,10 @@ constexpr uint8_t kCondAl = 14;  // always
 
 // Assert cpu.flags carries exactly the given NZCV bits.
 void ExpectNZCV(const ThreadState& s, bool n, bool z, bool c, bool v) {
-  EXPECT_EQ(static_cast<bool>(s.cpu.flags & CPUState::kFlagNegative), n);
-  EXPECT_EQ(static_cast<bool>(s.cpu.flags & CPUState::kFlagZero), z);
-  EXPECT_EQ(static_cast<bool>(s.cpu.flags & CPUState::kFlagCarry), c);
-  EXPECT_EQ(static_cast<bool>(s.cpu.flags & CPUState::kFlagOverflow), v);
+  EXPECT_EQ(static_cast<bool>(s.cpu.flags & kFlagNMask), n);
+  EXPECT_EQ(static_cast<bool>(s.cpu.flags & kFlagZMask), z);
+  EXPECT_EQ(static_cast<bool>(s.cpu.flags & kFlagCMask), c);
+  EXPECT_EQ(static_cast<bool>(s.cpu.flags & kFlagVMask), v);
 }
 
 // FCMP greater (Sn > Sm): NZCV = 0,0,1,0 (C only).
@@ -8683,7 +8683,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSCondTrueCompares) {
   static const uint32_t code[] = {FccmpS(1, 2, /*nzcv=*/0x0, kCondEq)};
   SetVf32(&state_, 1, 3.0f);
   SetVf32(&state_, 2, 1.0f);
-  state_.cpu.flags = CPUState::kFlagZero;  // eq holds
+  state_.cpu.flags = kFlagZMask;  // eq holds
   bool ok = false;
   RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
   ASSERT_TRUE(ok);
@@ -8720,7 +8720,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpSNeCondFalseWritesImm) {
   static const uint32_t code[] = {FccmpS(1, 2, /*nzcv=*/0b0110, kCondNe)};
   SetVf32(&state_, 1, 1.0f);  // would be "less" if the compare ran
   SetVf32(&state_, 2, 2.0f);
-  state_.cpu.flags = CPUState::kFlagZero;  // ne fails
+  state_.cpu.flags = kFlagZMask;  // ne fails
   bool ok = false;
   RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
   ASSERT_TRUE(ok);
@@ -9017,7 +9017,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FccmpHTrueGreater) {
   static const uint32_t code[] = {FccmpH(1, 2, /*nzcv=*/0, /*cond=*/kCondEq)};
   SetVu16(&state_, 1, 0x4000);  // 2.0h
   SetVu16(&state_, 2, 0x3C00);  // 1.0h
-  state_.cpu.flags = CPUState::kFlagZero;  // cond EQ true -> do the compare
+  state_.cpu.flags = kFlagZMask;  // cond EQ true -> do the compare
   bool ok = false;
   RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
   ASSERT_TRUE(ok);

@@ -591,7 +591,7 @@ std::optional<HeavyOptimizerFrontend::NZCVStoreTail> HeavyOptimizerFrontend::Mat
   const MachineInsn* insn = previous();
   bool is_sub = false;
   if (insn != nullptr && insn->opcode() == kMachineOpXorlRegImm) {
-    if (insn->RegAt(0) != raw || x86_64::AsMachineInsnX86_64(insn)->imm() != CPUState::kFlagCarry) {
+    if (insn->RegAt(0) != raw || x86_64::AsMachineInsnX86_64(insn)->imm() != kFlagCMask) {
       return std::nullopt;
     }
     is_sub = true;
@@ -720,7 +720,7 @@ void HeavyOptimizerFrontend::EmitNZCVStoreTail(const NZCVStoreTail& tail) {
   Register raw = tail.raw;
   raw = std::get<0>(Gen<x86_64::AndlRegImm, kNoSSA>(raw, static_cast<int32_t>(kFlagsNZCVMask)));
   if (tail.is_sub) {
-    raw = std::get<0>(Gen<x86_64::XorlRegImm, kNoSSA>(raw, static_cast<int32_t>(CPUState::kFlagCarry)));
+    raw = std::get<0>(Gen<x86_64::XorlRegImm, kNoSSA>(raw, static_cast<int32_t>(kFlagCMask)));
   }
   builder_.Gen<x86_64::MovwOpReg>(
       {.base = x86_64::kMachineRegRBP,
@@ -768,7 +768,7 @@ void HeavyOptimizerFrontend::AddFusedCondBranchEntries() {
     builder_.Gen<x86_64::MovwRegOp>(fused.tail.raw,
                                     {.base = x86_64::kMachineRegRBP, .disp = flags_disp});
     if (fused.tail.is_sub) {
-      Gen<x86_64::XorlRegImm, kNoSSA>(fused.tail.raw, static_cast<int32_t>(CPUState::kFlagCarry));
+      Gen<x86_64::XorlRegImm, kNoSSA>(fused.tail.raw, static_cast<int32_t>(kFlagCMask));
     }
     EmitCondBranch(fused.cond, fused.then_bb, fused.else_bb);
     ir->AddEdge(entry_bb, fused.then_bb);
@@ -1088,16 +1088,16 @@ void HeavyOptimizerFrontend::ConditionalCompare(bool is_neg,
   auto emit_immediate_path = [&]() {
     uint16_t flags_val = 0;
     if (nzcv & 0x8) {
-      flags_val |= CPUState::kFlagNegative;
+      flags_val |= kFlagNMask;
     }
     if (nzcv & 0x4) {
-      flags_val |= CPUState::kFlagZero;
+      flags_val |= kFlagZMask;
     }
     if (nzcv & 0x2) {
-      flags_val |= CPUState::kFlagCarry;
+      flags_val |= kFlagCMask;
     }
     if (nzcv & 0x1) {
-      flags_val |= CPUState::kFlagOverflow;
+      flags_val |= kFlagVMask;
     }
     Register imm_reg = GetImm(flags_val);
     builder_.Gen<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags_disp}, imm_reg);
@@ -1286,16 +1286,16 @@ void HeavyOptimizerFrontend::FpConditionalCompare(
   auto emit_immediate_path = [&]() {
     uint16_t flags_val = 0;
     if (args.nzcv & 0x8) {
-      flags_val |= CPUState::kFlagNegative;
+      flags_val |= kFlagNMask;
     }
     if (args.nzcv & 0x4) {
-      flags_val |= CPUState::kFlagZero;
+      flags_val |= kFlagZMask;
     }
     if (args.nzcv & 0x2) {
-      flags_val |= CPUState::kFlagCarry;
+      flags_val |= kFlagCMask;
     }
     if (args.nzcv & 0x1) {
-      flags_val |= CPUState::kFlagOverflow;
+      flags_val |= kFlagVMask;
     }
     Register imm = GetImm(flags_val);
     builder_.Gen<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags_disp}, imm);
@@ -3080,7 +3080,7 @@ void HeavyOptimizerFrontend::FoldUnsignedCompareNZCV() {
       continue;
     }
     save.pop_front();
-    save.front() = ir->NewInsn<x86_64::MovlRegImm>(fused.tail.raw, CPUState::kFlagNegative);
+    save.front() = ir->NewInsn<x86_64::MovlRegImm>(fused.tail.raw, kFlagNMask);
     auto& rest = other->insn_list();
     rest.splice(rest.begin(), list, read);
     auto* repeat = ir->CloneInstruction(*cmp);
@@ -3204,7 +3204,7 @@ void HeavyOptimizerFrontend::Finalize(GuestAddr stop_pc) {
     auto test = std::prev(list.end(), 2);
     auto load = std::prev(test);
     if ((*test)->opcode() != kMachineOpTestwRegImm ||
-        x86_64::AsMachineInsnX86_64(*test)->imm() != CPUState::kFlagZero ||
+        x86_64::AsMachineInsnX86_64(*test)->imm() != kFlagZMask ||
         (*load)->opcode() != kMachineOpMovwRegMemBaseDisp ||
         (*load)->RegAt(1) != x86_64::kMachineRegRBP ||
         x86_64::AsMachineInsnX86_64(*load)->disp() != offsetof(ThreadState, cpu.flags) ||

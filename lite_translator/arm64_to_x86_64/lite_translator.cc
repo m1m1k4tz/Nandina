@@ -527,10 +527,10 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
 //
 // ARM64 NZCV flags are stored in ThreadState.cpu.flags as a uint16_t.
 // On x86_64 host, the bit positions are:
-//   N = bit 15 (CPUState::kFlagNegative)
-//   Z = bit 14 (CPUState::kFlagZero)
-//   C = bit 8  (CPUState::kFlagCarry)
-//   V = bit 0  (CPUState::kFlagOverflow)
+//   N = bit 15 (kFlagNMask)
+//   Z = bit 14 (kFlagZMask)
+//   C = bit 8  (kFlagCMask)
+//   V = bit 0  (kFlagVMask)
 //
 void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
   Assembler::Label* cont = as_.MakeLabel();
@@ -610,10 +610,10 @@ void LiteTranslator::ConditionalCompare(bool is_neg, bool is_64bit, Register rn,
     // ARM64 nzcv immediate: bit3=N, bit2=Z, bit1=C, bit0=V
     // Map to x86_64 flag positions: N=bit15, Z=bit14, C=bit8, V=bit0
     uint16_t flags_val = 0;
-    if (nzcv & 0x8) flags_val |= CPUState::kFlagNegative;
-    if (nzcv & 0x4) flags_val |= CPUState::kFlagZero;
-    if (nzcv & 0x2) flags_val |= CPUState::kFlagCarry;
-    if (nzcv & 0x1) flags_val |= CPUState::kFlagOverflow;
+    if (nzcv & 0x8) flags_val |= kFlagNMask;
+    if (nzcv & 0x4) flags_val |= kFlagZMask;
+    if (nzcv & 0x2) flags_val |= kFlagCMask;
+    if (nzcv & 0x1) flags_val |= kFlagVMask;
     Register imm_reg = AllocTempReg();
     as_.Movl(imm_reg, static_cast<int32_t>(flags_val));
     as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, imm_reg);

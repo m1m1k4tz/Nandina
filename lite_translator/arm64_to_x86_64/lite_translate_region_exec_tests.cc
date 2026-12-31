@@ -4628,14 +4628,14 @@ TEST_F(Arm64LiteTranslateRegionTest, LdtrSignedLoadsInterpreter) {
 
 TEST_F(Arm64LiteTranslateRegionTest, ScaledWordAndPointerArithmeticPreserveNZCV) {
   static const uint32_t code[] = {UbfmX(0, 0, 62, 31), AddImmX(1, 1, 16), SubImmX(2, 1, 17)};
-  state_.cpu.flags = CPUState::kFlagOverflow | CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagVMask | kFlagCMask;
   state_.cpu.x[0] = 0x12345678ffffffffULL;
   state_.cpu.x[1] = UINT64_MAX - 7;
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(state_.cpu.x[0], 0x3fffffffcULL);
   EXPECT_EQ(state_.cpu.x[1], 8u);
   EXPECT_EQ(state_.cpu.x[2], UINT64_MAX - 8);
-  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagOverflow | CPUState::kFlagCarry);
+  EXPECT_EQ(state_.cpu.flags, kFlagVMask | kFlagCMask);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, AddImmediate) {
@@ -4667,10 +4667,10 @@ TEST_F(Arm64LiteTranslateRegionTest, SubsSetsFlagsZero) {
   EXPECT_TRUE(Run(code, ToGuestAddr(code) + sizeof(code)));
   EXPECT_EQ(state_.cpu.x[2], 0ULL);
   // Flags: N=0, Z=1, C=1 (no borrow), V=0
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, SubsSetsFlagsNegative) {
@@ -4684,10 +4684,10 @@ TEST_F(Arm64LiteTranslateRegionTest, SubsSetsFlagsNegative) {
   // 5 - 10 wraps around in unsigned
   EXPECT_EQ(state_.cpu.x[2], static_cast<uint64_t>(-5LL));
   // Flags: N=1, Z=0, C=0 (borrow occurred), V=0
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagOverflow);
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);
+  EXPECT_FALSE(state_.cpu.flags & kFlagVMask);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, CmpBranchEqTaken) {
@@ -4816,7 +4816,7 @@ TEST_F(Arm64LiteTranslateRegionTest, CcmpConditionPaths) {
       CcmpRegX(0, 1, /*nzcv=*/0x0, kCondEQ),  // EQ met -> CMP X0,X1 -> Z=1
   };
   EXPECT_TRUE(Run(taken, ToGuestAddr(taken) + sizeof(taken)));
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
 
   // cond FALSE: CCMP writes the nzcv immediate. Use NE with Z=1 (NE false);
   // nzcv=0x0 -> all flags cleared, in particular Z=0.
@@ -4827,7 +4827,7 @@ TEST_F(Arm64LiteTranslateRegionTest, CcmpConditionPaths) {
       CcmpRegX(0, 1, /*nzcv=*/0x0, kCondNE),  // NE not met -> flags = 0
   };
   EXPECT_TRUE(Run(imm, ToGuestAddr(imm) + sizeof(imm)));
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, CbzTaken) {
@@ -4917,8 +4917,8 @@ TEST_F(Arm64LiteTranslateRegionTest, CselSingleFlagAliasesAndZeroRegisters) {
       const bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
       const bool conditions[] = {z, !z, c, !c, n, !n, v, !v};
       const bool take = conditions[cond];
-      const uint16_t flags = (n ? CPUState::kFlagNegative : 0) | (z ? CPUState::kFlagZero : 0) |
-                             (c ? CPUState::kFlagCarry : 0) | (v ? CPUState::kFlagOverflow : 0);
+      const uint16_t flags = (n ? kFlagNMask : 0) | (z ? kFlagZMask : 0) |
+                             (c ? kFlagCMask : 0) | (v ? kFlagVMask : 0);
       state_.cpu.flags = flags;
       state_.cpu.sp = 0x7000000000ULL;
       state_.cpu.x[0] = state_.cpu.x[2] = state_.cpu.x[4] = kLeft;
@@ -6943,7 +6943,7 @@ TEST_F(Arm64LiteTranslateRegionTest, VariableShiftPreservesMappedCountAndData) {
     ASSERT_EQ(end, start + sizeof(code));
     auto host = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
     state_.cpu.insn_addr = start;
-    state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+    state_.cpu.flags = kFlagCMask | kFlagVMask;
     state_.cpu.x[0] = 0x8000'0000'ffff'1234ULL;
     state_.cpu.x[1] = 65;
     state_.cpu.x[2] = 4;
@@ -6958,7 +6958,7 @@ TEST_F(Arm64LiteTranslateRegionTest, VariableShiftPreservesMappedCountAndData) {
     EXPECT_EQ(state_.cpu.x[7], 0x8000'0000'0000'0020ULL);
     EXPECT_EQ(state_.cpu.x[8], 0xffff'1234u);
     EXPECT_EQ(state_.cpu.x[9], 130u);
-    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagOverflow);
+    EXPECT_EQ(state_.cpu.flags, kFlagCMask | kFlagVMask);
   }
 }
 
@@ -8016,7 +8016,7 @@ TEST_F(Arm64LiteTranslateRegionTest, LdxpLoadsPairX) {
 TEST_F(Arm64LiteTranslateRegionTest, RenamedMoveAndImmediatePreserveFlagsAndWidth) {
   state_.cpu.x[0] = 0x12345678ffffffffULL;
   state_.cpu.x[3] = 7;
-  state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagNegative;
+  state_.cpu.flags = kFlagCMask | kFlagNMask;
   static const uint32_t code[] = {
       0xaa0003e1,  // mov x1, x0
       0x2a0103e1,  // mov w1, w1
@@ -8033,7 +8033,7 @@ TEST_F(Arm64LiteTranslateRegionTest, RenamedMoveAndImmediatePreserveFlagsAndWidt
   EXPECT_EQ(state_.cpu.x[4], 0xffffffffu);
   EXPECT_EQ(state_.cpu.x[5], ~state_.cpu.x[0]);
   EXPECT_EQ(state_.cpu.x[6], state_.cpu.x[0] << 1);
-  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry | CPUState::kFlagNegative);
+  EXPECT_EQ(state_.cpu.flags, kFlagCMask | kFlagNMask);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, RenamedAddressOverwrittenWithTaggedPointer) {
@@ -18679,7 +18679,7 @@ TEST_F(Arm64LiteTranslateRegionTest, AddgSubgTagArithmetic) {
 TEST_F(Arm64LiteTranslateRegionTest, RndrReturnsEntropyAndClearsFlags) {
   static const uint32_t code0[] = {0xD53B2400u};      // mrs x0, RNDR
   static const uint32_t code1[] = {0xD53B2400u | 1u};  // mrs x1, RNDR
-  state_.cpu.flags = CPUState::kFlagCarry | CPUState::kFlagZero;
+  state_.cpu.flags = kFlagCMask | kFlagZMask;
   state_.cpu.insn_addr = ToGuestAddr(code0);
   InterpretInsn(&state_);
   EXPECT_EQ(state_.cpu.insn_addr, ToGuestAddr(code0) + 4);
@@ -31368,7 +31368,7 @@ TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNFixKeepsPayloadAndFlags) {
     StoreFp64(state_.cpu, 2, 1.0);
     state_.cpu.v[3] = 0;
     state_.cpu.v[4] = ~__uint128_t{0};
-    state_.cpu.flags = CPUState::kFlagCarry;
+    state_.cpu.flags = kFlagCMask;
     state_.cpu.emulated_fpsr = 1u << 27;
     _mm_setcsr(0x1f80u);
     const bool ok = Run(code, ToGuestAddr(code) + sizeof(code));
@@ -31376,7 +31376,7 @@ TEST_F(Arm64LiteTranslateRegionTest, AdjacentScalarNaNFixKeepsPayloadAndFlags) {
     ASSERT_TRUE(ok);
     EXPECT_EQ(state_.cpu.v[1], static_cast<__uint128_t>(c.output));
     EXPECT_EQ(state_.cpu.v[4], state_.cpu.v[1]);
-    EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry);
+    EXPECT_EQ(state_.cpu.flags, kFlagCMask);
     EXPECT_EQ(state_.cpu.emulated_fpsr & ((1u << 27) | 1u), (1u << 27) | c.invalid);
   }
 }
@@ -48514,30 +48514,30 @@ TEST_F(Arm64LiteTranslateRegionTest, DupGeneral2DFromXReg) {
 // thus all TLS.
 TEST_F(Arm64LiteTranslateRegionTest, AdcsCarryOutOnSaturatedAddend) {
   // adcs x0, x1, x2 ; carry-in=1, x1=5, x2=0xFFFF...FF -> x0=5, carry-out=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 0xFFFFFFFFFFFFFFFFULL;
   Interpret(0xba020020U);  // adcs x0, x1, x2
   EXPECT_EQ(state_.cpu.x[0], 5ULL);
-  EXPECT_TRUE((state_.cpu.flags & CPUState::kFlagCarry) != 0) << "carry-out lost";
-  EXPECT_FALSE((state_.cpu.flags & CPUState::kFlagZero) != 0);
+  EXPECT_TRUE((state_.cpu.flags & kFlagCMask) != 0) << "carry-out lost";
+  EXPECT_FALSE((state_.cpu.flags & kFlagZMask) != 0);
 
   // carry-in=1, x1=0, x2=0xFFFF...FF -> x0=0 (=2^64 mod 2^64), carry-out=1, Z=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 0;
   state_.cpu.x[2] = 0xFFFFFFFFFFFFFFFFULL;
   Interpret(0xba020020U);  // adcs x0, x1, x2
   EXPECT_EQ(state_.cpu.x[0], 0ULL);
-  EXPECT_TRUE((state_.cpu.flags & CPUState::kFlagCarry) != 0);
-  EXPECT_TRUE((state_.cpu.flags & CPUState::kFlagZero) != 0);
+  EXPECT_TRUE((state_.cpu.flags & kFlagCMask) != 0);
+  EXPECT_TRUE((state_.cpu.flags & kFlagZMask) != 0);
 
   // 32-bit: adcs w0, w1, w2 ; carry-in=1, w1=5, w2=0xFFFFFFFF -> w0=5, C=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 0xFFFFFFFFULL;
   Interpret(0x3a020020U);  // adcs w0, w1, w2
   EXPECT_EQ(state_.cpu.x[0], 5ULL);
-  EXPECT_TRUE((state_.cpu.flags & CPUState::kFlagCarry) != 0);
+  EXPECT_TRUE((state_.cpu.flags & kFlagCMask) != 0);
 
   // Sanity: no wrap, carry-in=0 -> normal sum, no carry-out.
   state_.cpu.flags = 0;
@@ -48545,7 +48545,7 @@ TEST_F(Arm64LiteTranslateRegionTest, AdcsCarryOutOnSaturatedAddend) {
   state_.cpu.x[2] = 20;
   Interpret(0xba020020U);  // adcs x0, x1, x2
   EXPECT_EQ(state_.cpu.x[0], 30ULL);
-  EXPECT_FALSE((state_.cpu.flags & CPUState::kFlagCarry) != 0);
+  EXPECT_FALSE((state_.cpu.flags & kFlagCMask) != 0);
 }
 
 // JIT (lite) coverage for ADC/ADCS/SBC/SBCS. Before this cycle AddSubWithCarry
@@ -48553,14 +48553,14 @@ TEST_F(Arm64LiteTranslateRegionTest, AdcsCarryOutOnSaturatedAddend) {
 // via Run() (a bail would make Run() return false).
 TEST_F(Arm64LiteTranslateRegionTest, AdcSbcJit) {
   // ADC X0, X1, X2, carry-in=1: 5 + 10 + 1 = 16. ADC does not set flags.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 10;
   state_.cpu.x[0] = 0xDEAD;
   static const uint32_t adc[] = {0x9A020020U};  // adc x0, x1, x2
   EXPECT_TRUE(Run(adc, ToGuestAddr(adc) + sizeof(adc)));
   EXPECT_EQ(state_.cpu.x[0], 16ULL);
-  EXPECT_EQ(state_.cpu.flags, CPUState::kFlagCarry);  // unchanged (ADC, no S)
+  EXPECT_EQ(state_.cpu.flags, kFlagCMask);  // unchanged (ADC, no S)
 
   // ADC X0, X1, X2, carry-in=0: 5 + 10 + 0 = 15.
   state_.cpu.flags = 0;
@@ -48570,7 +48570,7 @@ TEST_F(Arm64LiteTranslateRegionTest, AdcSbcJit) {
   EXPECT_EQ(state_.cpu.x[0], 15ULL);
 
   // SBC X0, X1, X2, carry-in=1: 100 - 30 - (1-1) = 70.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 100;
   state_.cpu.x[2] = 30;
   static const uint32_t sbc[] = {0xDA020020U};  // sbc x0, x1, x2
@@ -48588,58 +48588,58 @@ TEST_F(Arm64LiteTranslateRegionTest, AdcSbcJit) {
 TEST_F(Arm64LiteTranslateRegionTest, AdcsSbcsFlagsJit) {
   // ADCS X0, X1, X2: saturated-addend carry-out (the RSA/TLS bignum case).
   // carry-in=1, x1=5, x2=all-ones -> x0=5, carry-out=1, Z=0.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 0xFFFFFFFFFFFFFFFFULL;
   static const uint32_t adcs[] = {0xBA020020U};  // adcs x0, x1, x2
   EXPECT_TRUE(Run(adcs, ToGuestAddr(adcs) + sizeof(adcs)));
   EXPECT_EQ(state_.cpu.x[0], 5ULL);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry) << "carry-out lost";
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask) << "carry-out lost";
+  EXPECT_FALSE(state_.cpu.flags & kFlagZMask);
 
   // carry-in=1, x1=0, x2=all-ones -> x0=0, carry-out=1, Z=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 0;
   state_.cpu.x[2] = 0xFFFFFFFFFFFFFFFFULL;
   EXPECT_TRUE(Run(adcs, ToGuestAddr(adcs) + sizeof(adcs)));
   EXPECT_EQ(state_.cpu.x[0], 0ULL);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagZero);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
+  EXPECT_TRUE(state_.cpu.flags & kFlagZMask);
 
   // SBCS X0, X1, X2, carry-in=1, no borrow: 100 - 30 = 70, ARM C=1 (no borrow).
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 100;
   state_.cpu.x[2] = 30;
   static const uint32_t sbcs[] = {0xFA020020U};  // sbcs x0, x1, x2
   EXPECT_TRUE(Run(sbcs, ToGuestAddr(sbcs) + sizeof(sbcs)));
   EXPECT_EQ(state_.cpu.x[0], 70ULL);
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);  // no borrow -> C=1
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagNegative);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);  // no borrow -> C=1
+  EXPECT_FALSE(state_.cpu.flags & kFlagNMask);
 
   // SBCS X0, X1, X2, carry-in=1, borrow: 30 - 100 = -70, ARM C=0 (borrow), N=1.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 30;
   state_.cpu.x[2] = 100;
   EXPECT_TRUE(Run(sbcs, ToGuestAddr(sbcs) + sizeof(sbcs)));
   EXPECT_EQ(state_.cpu.x[0], static_cast<uint64_t>(-70LL));
-  EXPECT_FALSE(state_.cpu.flags & CPUState::kFlagCarry);  // borrow -> C=0
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagNegative);
+  EXPECT_FALSE(state_.cpu.flags & kFlagCMask);  // borrow -> C=0
+  EXPECT_TRUE(state_.cpu.flags & kFlagNMask);
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, Adcs32BitAndNgcJit) {
   // 32-bit ADCS W0, W1, W2: carry-in=1, w1=5, w2=0xFFFFFFFF -> w0=5 (wraps),
   // carry-out=1, result zero-extended to 64.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[1] = 5;
   state_.cpu.x[2] = 0xFFFFFFFFULL;
   state_.cpu.x[0] = 0xDEADBEEFDEADBEEFULL;
   static const uint32_t adcs32[] = {0x3A020020U};  // adcs w0, w1, w2
   EXPECT_TRUE(Run(adcs32, ToGuestAddr(adcs32) + sizeof(adcs32)));
   EXPECT_EQ(state_.cpu.x[0], 5ULL);  // upper 32 zero-extended
-  EXPECT_TRUE(state_.cpu.flags & CPUState::kFlagCarry);
+  EXPECT_TRUE(state_.cpu.flags & kFlagCMask);
 
   // NGC X0, X2 = SBC X0, XZR, X2 (rn=31). carry-in=1: 0 - 5 - 0 = -5.
-  state_.cpu.flags = CPUState::kFlagCarry;
+  state_.cpu.flags = kFlagCMask;
   state_.cpu.x[2] = 5;
   static const uint32_t ngc[] = {0xDA0203E0U};  // ngc x0, x2  (sbc x0, xzr, x2)
   EXPECT_TRUE(Run(ngc, ToGuestAddr(ngc) + sizeof(ngc)));
@@ -50211,7 +50211,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FcselDestAliasesSourceNotCorrupted) {
   };
 
   // rd == rn, condition TRUE -> must keep V[rn] (the destination's own value).
-  state_.cpu.flags = CPUState::kFlagZero;  // Z=1 -> eq true
+  state_.cpu.flags = kFlagZMask;  // Z=1 -> eq true
   set_d(0, 3.14);
   set_d(1, -3.14);
   uint32_t insn = fcsel_d(0, 0, 1, kEq);  // fcsel d0, d0, d1, eq
@@ -50219,7 +50219,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FcselDestAliasesSourceNotCorrupted) {
   EXPECT_EQ(get_d(0), 3.14);
 
   // rd == rm, condition FALSE -> must keep V[rm] (the destination's own value).
-  state_.cpu.flags = CPUState::kFlagZero;  // Z=1 -> ne false -> pick rm
+  state_.cpu.flags = kFlagZMask;  // Z=1 -> ne false -> pick rm
   set_d(0, 7.5);
   set_d(1, -2.25);
   insn = fcsel_d(1, 0, 1, kNe);  // fcsel d1, d0, d1, ne  (ne false -> d1)
@@ -50227,7 +50227,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FcselDestAliasesSourceNotCorrupted) {
   EXPECT_EQ(get_d(1), -2.25);
 
   // Non-aliasing sanity: rd distinct, condition TRUE picks rn.
-  state_.cpu.flags = CPUState::kFlagZero;
+  state_.cpu.flags = kFlagZMask;
   set_d(0, 1.0);
   set_d(1, 2.0);
   set_d(2, 9.0);
@@ -50236,7 +50236,7 @@ TEST_F(Arm64LiteTranslateRegionTest, FcselDestAliasesSourceNotCorrupted) {
   EXPECT_EQ(get_d(2), 1.0);
 
   // Single-precision rd == rn aliasing.
-  state_.cpu.flags = CPUState::kFlagZero;
+  state_.cpu.flags = kFlagZMask;
   set_s(0, 6.25f);
   set_s(1, -6.25f);
   insn = fcsel_s(0, 0, 1, kEq);  // fcsel s0, s0, s1, eq

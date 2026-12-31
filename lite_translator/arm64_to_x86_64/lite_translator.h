@@ -713,7 +713,7 @@ class LiteTranslator {
     as_.Setcc(Condition::kOverflow, Assembler::rax);
     as_.Andl(Assembler::rax, static_cast<int32_t>(kFlagsNZCVMask));
     if (is_sub) {
-      as_.Xorl(Assembler::rax, static_cast<int32_t>(CPUState::kFlagCarry));  // invert ARM borrow
+      as_.Xorl(Assembler::rax, static_cast<int32_t>(kFlagCMask));  // invert ARM borrow
     }
     int32_t flags_offset = offsetof(ThreadState, cpu.flags);
     as_.Movw({.base = Assembler::rbp, .disp = flags_offset}, Assembler::rax);

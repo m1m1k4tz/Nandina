@@ -770,10 +770,10 @@
     // ARM NZCV layout matches CPUState::kFlag{Negative,Zero,Carry,Overflow}:
     //   N = bit 15, Z = bit 14, C = bit 8, V = bit 0.
     const int32_t imm_flags =
-        ((args.nzcv & 0b1000) ? CPUState::kFlagNegative : 0) |
-        ((args.nzcv & 0b0100) ? CPUState::kFlagZero : 0) |
-        ((args.nzcv & 0b0010) ? CPUState::kFlagCarry : 0) |
-        ((args.nzcv & 0b0001) ? CPUState::kFlagOverflow : 0);
+        ((args.nzcv & 0b1000) ? kFlagNMask : 0) |
+        ((args.nzcv & 0b0100) ? kFlagZMask : 0) |
+        ((args.nzcv & 0b0010) ? kFlagCMask : 0) |
+        ((args.nzcv & 0b0001) ? kFlagVMask : 0);
 
     // Step 1: snapshot flags for the condition test.
     as_.Movzxwl(flags_reg, {.base = Assembler::rbp, .disp = flags_off});

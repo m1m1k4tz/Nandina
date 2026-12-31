@@ -275,7 +275,7 @@ TEST(MachineIRForwardCopiesTest, FoldNZCVOnlyOnUniqueIntegerEqualityEdge) {
       flush->set_recovery_pc(4);
     }
     builder.Gen<AndlRegImm>(packed, kFlagsNZCVMask, scratch);
-    builder.Gen<XorlRegImm>(packed, CPUState::kFlagCarry, scratch);
+    builder.Gen<XorlRegImm>(packed, kFlagCMask, scratch);
     builder.Gen<MovwOpReg>({.base = kMachineRegRBP}, packed);
     if (test == kLiveFlags) {
       auto extra = ir.AllocVReg();
@@ -298,7 +298,7 @@ TEST(MachineIRForwardCopiesTest, FoldNZCVOnlyOnUniqueIntegerEqualityEdge) {
       ASSERT_EQ(mov->opcode(), kMachineOpMovlRegImm);
       EXPECT_EQ(mov->RegAt(0), packed);
       EXPECT_EQ(AsMachineInsnX86_64(mov)->imm(),
-                uint64_t{CPUState::kFlagZero | CPUState::kFlagCarry});
+                uint64_t{kFlagZMask | kFlagCMask});
     }
   }
 }

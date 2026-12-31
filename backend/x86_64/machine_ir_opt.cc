@@ -217,11 +217,11 @@ void RemoveDeadCode(MachineIR* machine_ir) {
       // Replace only the final XOR when its own host flags are dead. The
       // ordinary reverse walk retains any independently used AND or COPY.
       if (insn->opcode() == kMachineOpXorlRegImm && !insn->has_side_effects() &&
-          AsMachineInsnX86_64(insn)->imm() == CPUState::kFlagCarry &&
+          AsMachineInsnX86_64(insn)->imm() == kFlagCMask &&
           !is_reg_used[insn->RegAt(1)] && insn->RegAt(0).IsVReg() &&
           bb != machine_ir->bb_list().front() && IsEqualSubtractionNZCV(bb, insn_it.base())) {
         insn = machine_ir->NewInsn<MovlRegImm>(insn->RegAt(0),
-                                               CPUState::kFlagZero | CPUState::kFlagCarry);
+                                               kFlagZMask | kFlagCMask);
         *insn_it.base() = insn;
       }
 #endif

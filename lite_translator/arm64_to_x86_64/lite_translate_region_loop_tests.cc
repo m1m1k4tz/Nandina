@@ -133,7 +133,7 @@ TEST_F(Arm64LiteLoopTest, ConditionalRegionEndsKeepBothExits) {
     const uint32_t code[] = {kAddX1X1Imm1, branch};
     auto host = Translate(code, /*allow_loops=*/false);
     for (bool taken : {false, true}) {
-      state_.cpu.flags = taken ? static_cast<uint16_t>(CPUState::kFlagZero) : 0;
+      state_.cpu.flags = taken ? static_cast<uint16_t>(kFlagZMask) : 0;
       state_.cpu.x[0] = taken ? 0 : 1;
       state_.cpu.x[1] = 41;
       RunOnce(host, ToGuestAddr(code) + (taken ? 0 : sizeof(code)));

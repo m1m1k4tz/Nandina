@@ -744,7 +744,7 @@ class HeavyOptimizerFrontend {
     builder_.Gen<PseudoReadFlags>(PseudoReadFlags::kWithOverflow, raw, flags_vreg);
     raw = std::get<0>(Gen<x86_64::AndlRegImm, kNoSSA>(raw, static_cast<int32_t>(kFlagsNZCVMask)));
     if (is_sub) {
-      raw = std::get<0>(Gen<x86_64::XorlRegImm, kNoSSA>(raw, static_cast<int32_t>(CPUState::kFlagCarry)));
+      raw = std::get<0>(Gen<x86_64::XorlRegImm, kNoSSA>(raw, static_cast<int32_t>(kFlagCMask)));
     }
     builder_.Gen<x86_64::MovwOpReg>(
         {.base = x86_64::kMachineRegRBP,

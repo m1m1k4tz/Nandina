@@ -1059,10 +1059,10 @@
     // condition bit inverts the test. Emit TEST after the false-case
     // arithmetic so that CMOV reads its flags, even for CSINC and CSNEG.
     if (cond <= Decoder::Condition::kVc) {
-      constexpr uint16_t kMasks[] = {CPUState::kFlagZero,
-                                     CPUState::kFlagCarry,
-                                     CPUState::kFlagNegative,
-                                     CPUState::kFlagOverflow};
+      constexpr uint16_t kMasks[] = {kFlagZMask,
+                                     kFlagCMask,
+                                     kFlagNMask,
+                                     kFlagVMask};
       const auto code = static_cast<uint8_t>(cond);
       const auto cc = (code & 1) ? Condition::kZero : Condition::kNotZero;
       as_.Testw({.base = Assembler::rbp, .disp = offsetof(ThreadState, cpu.flags)},

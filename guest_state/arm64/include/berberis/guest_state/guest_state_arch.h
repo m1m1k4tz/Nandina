@@ -66,14 +66,39 @@ inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
 
 inline constexpr unsigned kGuestCacheLineSize = 64;
 
-// ---- ARM64 NZCV flag-word layout ------------------------------------------
-// CPUState::flags stores NZCV in a host-aligned layout chosen so x86_64 LAHF
-// (AH: CF@8, ZF@14, SF@15) + SETO (bit 0) splat them into place (see
-// CPUState::FlagMask). These derived constants give the lite translator, the
-// heavy optimizer, and the differential fuzzers one source of truth for that
-// layout instead of re-hardcoding 0xC101 and bit indices 15/14/8/0 at every
-// flag-materialization site. All derived from CPUState::kFlag* so they track
-// the host layout; the static_asserts pin the x86_64 values.
+// ---- ARM64 NZCV flag-word layout (single source of truth) -----------------
+// CPUState::flags stores NZCV in one canonical layout on EVERY host: the x86 EFLAGS-style
+// layout (N=bit15, Z=bit14, C=bit8, V=bit0 -> mask 0xC101), chosen so x86_64 LAHF (AH: CF@8, ZF@14,
+// SF@15) + SETO (bit 0) splat the flags into place. The layout is deliberately NOT host dependent:
+// riscv64 hosts keep the same in-memory layout and the RV64 translator packs/unpacks it with
+// slli/andi/bexti/srli using the constants below.
+//
+// ARM semantics are preserved 1:1: C holds the architectural ARM carry (NOT the inverted x86 borrow
+// of SUB); the interpreter reads/writes it natively.
+//
+// NOTE: the external native_bridge_support header (guest_state_cpu_state.h) defines CPUState::kFlag*
+// with a different layout (N=3,Z=2,C=1,V=0) on non-x86_64 hosts. Nothing in this repository may use
+// CPUState::kFlag* - use the constants below. They only coincide with CPUState::kFlag* on x86_64.
+
+inline constexpr int8_t kFlagNBit = 15;
+inline constexpr int8_t kFlagZBit = 14;
+inline constexpr int8_t kFlagCBit = 8;
+inline constexpr int8_t kFlagVBit = 0;
+
+inline constexpr uint16_t kFlagNMask = uint16_t{1} << kFlagNBit;
+inline constexpr uint16_t kFlagZMask = uint16_t{1} << kFlagZBit;
+inline constexpr uint16_t kFlagCMask = uint16_t{1} << kFlagCBit;
+inline constexpr uint16_t kFlagVMask = uint16_t{1} << kFlagVBit;
+
+// Mask selecting the four NZCV bits within cpu.flags (== 0xC101).
+inline constexpr uint16_t kFlagsMask = kFlagNMask | kFlagZMask | kFlagCMask | kFlagVMask;
+
+// Legacy spellings kept so existing code keeps compiling.
+inline constexpr int8_t kFlagNegativeBit = kFlagNBit;
+inline constexpr int8_t kFlagZeroBit = kFlagZBit;
+inline constexpr int8_t kFlagCarryBit = kFlagCBit;
+inline constexpr int8_t kFlagOverflowBit = kFlagVBit;
+inline constexpr uint16_t kFlagsNZCVMask = kFlagsMask;
 
 // Bit index of a single-bit flag mask (e.g. 1<<15 -> 15).
 constexpr int8_t FlagBitIndex(uint32_t single_bit_mask) {
@@ -83,36 +108,43 @@ constexpr int8_t FlagBitIndex(uint32_t single_bit_mask) {
   return i;
 }
 
-inline constexpr int8_t kFlagNegativeBit = FlagBitIndex(CPUState::kFlagNegative);
-inline constexpr int8_t kFlagZeroBit = FlagBitIndex(CPUState::kFlagZero);
-inline constexpr int8_t kFlagCarryBit = FlagBitIndex(CPUState::kFlagCarry);
-inline constexpr int8_t kFlagOverflowBit = FlagBitIndex(CPUState::kFlagOverflow);
+// Architectural NZCV (bits 31:28 of PSTATE/NZCV, as read by MRS NZCV or stored in sigcontext
+// pstate) <-> cpu.flags. Pure bit moves; no inversion of C.
+constexpr uint32_t FlagsToNzcv(uint16_t flags) {
+  return (uint32_t{(flags & kFlagNMask) != 0} << 31) | (uint32_t{(flags & kFlagZMask) != 0} << 30) |
+         (uint32_t{(flags & kFlagCMask) != 0} << 29) | (uint32_t{(flags & kFlagVMask) != 0} << 28);
+}
 
-// Mask selecting the four NZCV bits within cpu.flags (== 0xC101 on x86_64).
-inline constexpr uint16_t kFlagsNZCVMask =
-    static_cast<uint16_t>(CPUState::kFlagNegative | CPUState::kFlagZero | CPUState::kFlagCarry |
-                          CPUState::kFlagOverflow);
+constexpr uint16_t NzcvToFlags(uint64_t nzcv) {
+  return static_cast<uint16_t>(((nzcv >> 31) & 1 ? kFlagNMask : 0) | ((nzcv >> 30) & 1 ? kFlagZMask : 0) |
+                               ((nzcv >> 29) & 1 ? kFlagCMask : 0) | ((nzcv >> 28) & 1 ? kFlagVMask : 0));
+}
 
 // ARM FCMP result encodings (ARM ARM C6.2.70) as cpu.flags words:
 //   greater   N0 Z0 C1 V0 -> C
 //   less      N1 Z0 C0 V0 -> N
 //   equal     N0 Z1 C1 V0 -> Z,C
 //   unordered N0 Z0 C1 V1 -> C,V
-inline constexpr uint16_t kFlagsFpGreater = CPUState::kFlagCarry;
-inline constexpr uint16_t kFlagsFpLess = CPUState::kFlagNegative;
-inline constexpr uint16_t kFlagsFpEqual = CPUState::kFlagZero | CPUState::kFlagCarry;
-inline constexpr uint16_t kFlagsFpUnordered = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+inline constexpr uint16_t kFlagsFpGreater = kFlagCMask;
+inline constexpr uint16_t kFlagsFpLess = kFlagNMask;
+inline constexpr uint16_t kFlagsFpEqual = kFlagZMask | kFlagCMask;
+inline constexpr uint16_t kFlagsFpUnordered = kFlagCMask | kFlagVMask;
 
-#if defined(__x86_64__)
-static_assert(kFlagsNZCVMask == 0xC101);
-static_assert(kFlagNegativeBit == 15 && (1 << kFlagNegativeBit) == CPUState::kFlagNegative);
-static_assert(kFlagZeroBit == 14 && (1 << kFlagZeroBit) == CPUState::kFlagZero);
-static_assert(kFlagCarryBit == 8 && (1 << kFlagCarryBit) == CPUState::kFlagCarry);
-static_assert(kFlagOverflowBit == 0 && (1 << kFlagOverflowBit) == CPUState::kFlagOverflow);
+// Host-independent checks of the canonical layout.
+static_assert(kFlagsMask == 0xC101);
+static_assert(FlagBitIndex(kFlagNMask) == kFlagNBit && FlagBitIndex(kFlagZMask) == kFlagZBit &&
+              FlagBitIndex(kFlagCMask) == kFlagCBit && FlagBitIndex(kFlagVMask) == kFlagVBit);
 static_assert(kFlagsFpGreater == 0x0100);
 static_assert(kFlagsFpLess == 0x8000);
 static_assert(kFlagsFpEqual == 0x4100);
 static_assert(kFlagsFpUnordered == 0x0101);
+static_assert(FlagsToNzcv(kFlagsMask) == 0xF000'0000u && NzcvToFlags(0xF000'0000u) == kFlagsMask);
+static_assert(FlagsToNzcv(kFlagCMask) == 0x2000'0000u && NzcvToFlags(0x2000'0000u) == kFlagCMask);
+
+// Hardware-match guarantee, only meaningful where native_bridge_support uses the x86 layout.
+#if defined(__x86_64__)
+static_assert(kFlagNMask == CPUState::kFlagNegative && kFlagZMask == CPUState::kFlagZero &&
+              kFlagCMask == CPUState::kFlagCarry && kFlagVMask == CPUState::kFlagOverflow);
 #endif
 
 }  // namespace berberis

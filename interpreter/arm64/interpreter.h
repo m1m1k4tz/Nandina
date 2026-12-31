@@ -530,10 +530,10 @@ class Interpreter {
       case Decoder::SystemReg::kNzcv: {
         // Convert internal flags to NZCV format: N[31] Z[30] C[29] V[28].
         uint32_t nzcv = 0;
-        if (state_->cpu.flags & CPUState::kFlagNegative) nzcv |= (1u << 31);
-        if (state_->cpu.flags & CPUState::kFlagZero) nzcv |= (1u << 30);
-        if (state_->cpu.flags & CPUState::kFlagCarry) nzcv |= (1u << 29);
-        if (state_->cpu.flags & CPUState::kFlagOverflow) nzcv |= (1u << 28);
+        if (state_->cpu.flags & kFlagNMask) nzcv |= (1u << 31);
+        if (state_->cpu.flags & kFlagZMask) nzcv |= (1u << 30);
+        if (state_->cpu.flags & kFlagCMask) nzcv |= (1u << 29);
+        if (state_->cpu.flags & kFlagVMask) nzcv |= (1u << 28);
         return nzcv;
       }
       case Decoder::SystemReg::kFpcr:
@@ -646,10 +646,10 @@ class Interpreter {
         break;
       case Decoder::SystemReg::kNzcv: {
         uint16_t flags = 0;
-        if (value & (1u << 31)) flags |= CPUState::kFlagNegative;
-        if (value & (1u << 30)) flags |= CPUState::kFlagZero;
-        if (value & (1u << 29)) flags |= CPUState::kFlagCarry;
-        if (value & (1u << 28)) flags |= CPUState::kFlagOverflow;
+        if (value & (1u << 31)) flags |= kFlagNMask;
+        if (value & (1u << 30)) flags |= kFlagZMask;
+        if (value & (1u << 29)) flags |= kFlagCMask;
+        if (value & (1u << 28)) flags |= kFlagVMask;
         state_->cpu.flags = flags;
         break;
       }
@@ -1796,7 +1796,7 @@ class Interpreter {
     CHECK(!exception_raised_);
     uint64_t op1 = is_64bit ? src1 : (src1 & 0xFFFFFFFFULL);
     uint64_t op2 = is_64bit ? src2 : (src2 & 0xFFFFFFFFULL);
-    uint64_t carry = (state_->cpu.flags & CPUState::kFlagCarry) ? 1 : 0;
+    uint64_t carry = (state_->cpu.flags & kFlagCMask) ? 1 : 0;
     uint64_t result;
     if (is_sub) {
       op2 = ~op2;
@@ -1814,8 +1814,8 @@ class Interpreter {
       // both ADC and SBC are handled as op1 + op2 + carry.
       uint16_t flags = 0;
       unsigned top_bit = is_64bit ? 63 : 31;
-      if ((result >> top_bit) & 1) flags |= CPUState::kFlagNegative;
-      if (result == 0) flags |= CPUState::kFlagZero;
+      if ((result >> top_bit) & 1) flags |= kFlagNMask;
+      if (result == 0) flags |= kFlagZMask;
       // C: true carry-out of op1 + op2 + carry, computed in a wider type so the
       // sum can exceed the operand width without losing the carry bit.
       bool carry_out;
@@ -1824,10 +1824,10 @@ class Interpreter {
       } else {
         carry_out = (op1 + op2 + carry) > 0xFFFFFFFFULL;
       }
-      if (carry_out) flags |= CPUState::kFlagCarry;
+      if (carry_out) flags |= kFlagCMask;
       // V: signed overflow — both addends agree in sign but differ from result.
       if (((op1 ^ result) & (op2 ^ result) & (uint64_t{1} << top_bit)) != 0) {
-        flags |= CPUState::kFlagOverflow;
+        flags |= kFlagVMask;
       }
       state_->cpu.flags = flags;
     }
@@ -3345,10 +3345,10 @@ class Interpreter {
     } else {
       // Condition is false: set flags to the immediate value.
       uint16_t flags = 0;
-      if (nzcv_imm & 0b1000) flags |= CPUState::kFlagNegative;
-      if (nzcv_imm & 0b0100) flags |= CPUState::kFlagZero;
-      if (nzcv_imm & 0b0010) flags |= CPUState::kFlagCarry;
-      if (nzcv_imm & 0b0001) flags |= CPUState::kFlagOverflow;
+      if (nzcv_imm & 0b1000) flags |= kFlagNMask;
+      if (nzcv_imm & 0b0100) flags |= kFlagZMask;
+      if (nzcv_imm & 0b0010) flags |= kFlagCMask;
+      if (nzcv_imm & 0b0001) flags |= kFlagVMask;
       state_->cpu.flags = flags;
     }
   }
@@ -3949,7 +3949,7 @@ class Interpreter {
       }
 
       uint32_t flags = 0;
-      if (exact) flags |= CPUState::kFlagZero;
+      if (exact) flags |= kFlagZMask;
       state_->cpu.flags = flags;
 
       if (args.rd < 31) {
@@ -5762,16 +5762,16 @@ class Interpreter {
 
       if (std::isnan(src_n) || std::isnan(src_m)) {
         // Unordered: N=0, Z=0, C=1, V=1
-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+        flags = kFlagCMask | kFlagVMask;
       } else if (src_n == src_m) {
         // Equal: N=0, Z=1, C=1, V=0
-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+        flags = kFlagZMask | kFlagCMask;
       } else if (src_n < src_m) {
         // Less than: N=1, Z=0, C=0, V=0
-        flags = CPUState::kFlagNegative;
+        flags = kFlagNMask;
       } else {
         // Greater than: N=0, Z=0, C=1, V=0
-        flags = CPUState::kFlagCarry;
+        flags = kFlagCMask;
       }
     } else if (args.ftype == 0b01) {
       // Double-precision.
@@ -5785,13 +5785,13 @@ class Interpreter {
       }
 
       if (std::isnan(src_n) || std::isnan(src_m)) {
-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+        flags = kFlagCMask | kFlagVMask;
       } else if (src_n == src_m) {
-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+        flags = kFlagZMask | kFlagCMask;
       } else if (src_n < src_m) {
-        flags = CPUState::kFlagNegative;
+        flags = kFlagNMask;
       } else {
-        flags = CPUState::kFlagCarry;
+        flags = kFlagCMask;
       }
     } else if (args.ftype == 0b11) {
       // Half-precision compare.
@@ -5807,13 +5807,13 @@ class Interpreter {
         src_m = FpHalfToSingle(bits_m);
       }
       if (std::isnan(src_n) || std::isnan(src_m)) {
-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+        flags = kFlagCMask | kFlagVMask;
       } else if (src_n == src_m) {
-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+        flags = kFlagZMask | kFlagCMask;
       } else if (src_n < src_m) {
-        flags = CPUState::kFlagNegative;
+        flags = kFlagNMask;
       } else {
-        flags = CPUState::kFlagCarry;
+        flags = kFlagCMask;
       }
     } else {
       Undefined();
@@ -5833,10 +5833,10 @@ class Interpreter {
 
     if (!EvaluateCondition(args.cond)) {
       uint16_t flags = 0;
-      if (args.nzcv & 0b1000) flags |= CPUState::kFlagNegative;
-      if (args.nzcv & 0b0100) flags |= CPUState::kFlagZero;
-      if (args.nzcv & 0b0010) flags |= CPUState::kFlagCarry;
-      if (args.nzcv & 0b0001) flags |= CPUState::kFlagOverflow;
+      if (args.nzcv & 0b1000) flags |= kFlagNMask;
+      if (args.nzcv & 0b0100) flags |= kFlagZMask;
+      if (args.nzcv & 0b0010) flags |= kFlagCMask;
+      if (args.nzcv & 0b0001) flags |= kFlagVMask;
       state_->cpu.flags = flags;
       return;
     }
@@ -5848,13 +5848,13 @@ class Interpreter {
       memcpy(&src_n, &state_->cpu.v[args.rn], 4);
       memcpy(&src_m, &state_->cpu.v[args.rm], 4);
       if (std::isnan(src_n) || std::isnan(src_m)) {
-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+        flags = kFlagCMask | kFlagVMask;
       } else if (src_n == src_m) {
-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+        flags = kFlagZMask | kFlagCMask;
       } else if (src_n < src_m) {
-        flags = CPUState::kFlagNegative;
+        flags = kFlagNMask;
       } else {
-        flags = CPUState::kFlagCarry;
+        flags = kFlagCMask;
       }
     } else if (args.ftype == 0b01) {
       double src_n;
@@ -5862,13 +5862,13 @@ class Interpreter {
       memcpy(&src_n, &state_->cpu.v[args.rn], 8);
       memcpy(&src_m, &state_->cpu.v[args.rm], 8);
       if (std::isnan(src_n) || std::isnan(src_m)) {
-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+        flags = kFlagCMask | kFlagVMask;
       } else if (src_n == src_m) {
-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+        flags = kFlagZMask | kFlagCMask;
       } else if (src_n < src_m) {
-        flags = CPUState::kFlagNegative;
+        flags = kFlagNMask;
       } else {
-        flags = CPUState::kFlagCarry;
+        flags = kFlagCMask;
       }
     } else if (args.ftype == 0b11) {
       // Half-precision (Armv8.2-FP16): widen both operands to FP32 and compare.
@@ -5879,13 +5879,13 @@ class Interpreter {
       float src_n = FpHalfToSingle(bits_n);
       float src_m = FpHalfToSingle(bits_m);
       if (std::isnan(src_n) || std::isnan(src_m)) {
-        flags = CPUState::kFlagCarry | CPUState::kFlagOverflow;
+        flags = kFlagCMask | kFlagVMask;
       } else if (src_n == src_m) {
-        flags = CPUState::kFlagZero | CPUState::kFlagCarry;
+        flags = kFlagZMask | kFlagCMask;
       } else if (src_n < src_m) {
-        flags = CPUState::kFlagNegative;
+        flags = kFlagNMask;
       } else {
-        flags = CPUState::kFlagCarry;
+        flags = kFlagCMask;
       }
     } else {
       Undefined();
@@ -9925,23 +9925,23 @@ class Interpreter {
 
     // N flag: result is negative.
     if ((result >> top_bit) & 1) {
-      flags |= CPUState::kFlagNegative;
+      flags |= kFlagNMask;
     }
 
     // Z flag: result is zero.
     uint64_t mask = is_64bit ? ~0ULL : 0xFFFFFFFFULL;
     if ((result & mask) == 0) {
-      flags |= CPUState::kFlagZero;
+      flags |= kFlagZMask;
     }
 
     // C and V flags.
     if (is_sub) {
       // SUB/CMP: C is set if there is NO borrow (i.e., operand1 >= operand2 unsigned).
       if (is_64bit) {
-        if (operand1 >= operand2) flags |= CPUState::kFlagCarry;
+        if (operand1 >= operand2) flags |= kFlagCMask;
       } else {
         if (static_cast<uint32_t>(operand1) >= static_cast<uint32_t>(operand2))
-          flags |= CPUState::kFlagCarry;
+          flags |= kFlagCMask;
       }
       // V: signed overflow.
       if (is_64bit) {
@@ -9949,23 +9949,23 @@ class Interpreter {
         int64_t b = static_cast<int64_t>(operand2);
         int64_t r = static_cast<int64_t>(result);
         if ((a >= 0 && b < 0 && r < 0) || (a < 0 && b >= 0 && r >= 0)) {
-          flags |= CPUState::kFlagOverflow;
+          flags |= kFlagVMask;
         }
       } else {
         int32_t a = static_cast<int32_t>(static_cast<uint32_t>(operand1));
         int32_t b = static_cast<int32_t>(static_cast<uint32_t>(operand2));
         int32_t r = static_cast<int32_t>(static_cast<uint32_t>(result));
         if ((a >= 0 && b < 0 && r < 0) || (a < 0 && b >= 0 && r >= 0)) {
-          flags |= CPUState::kFlagOverflow;
+          flags |= kFlagVMask;
         }
       }
     } else {
       // ADD/CMN: C is set if unsigned overflow occurred.
       if (is_64bit) {
-        if (result < operand1) flags |= CPUState::kFlagCarry;
+        if (result < operand1) flags |= kFlagCMask;
       } else {
         if (static_cast<uint32_t>(result) < static_cast<uint32_t>(operand1))
-          flags |= CPUState::kFlagCarry;
+          flags |= kFlagCMask;
       }
       // V: signed overflow.
       if (is_64bit) {
@@ -9973,14 +9973,14 @@ class Interpreter {
         int64_t b = static_cast<int64_t>(operand2);
         int64_t r = static_cast<int64_t>(result);
         if ((a >= 0 && b >= 0 && r < 0) || (a < 0 && b < 0 && r >= 0)) {
-          flags |= CPUState::kFlagOverflow;
+          flags |= kFlagVMask;
         }
       } else {
         int32_t a = static_cast<int32_t>(static_cast<uint32_t>(operand1));
         int32_t b = static_cast<int32_t>(static_cast<uint32_t>(operand2));
         int32_t r = static_cast<int32_t>(static_cast<uint32_t>(result));
         if ((a >= 0 && b >= 0 && r < 0) || (a < 0 && b < 0 && r >= 0)) {
-          flags |= CPUState::kFlagOverflow;
+          flags |= kFlagVMask;
         }
       }
     }
@@ -9994,13 +9994,13 @@ class Interpreter {
 
     // N flag.
     if ((result >> top_bit) & 1) {
-      flags |= CPUState::kFlagNegative;
+      flags |= kFlagNMask;
     }
 
     // Z flag.
     uint64_t mask = is_64bit ? ~0ULL : 0xFFFFFFFFULL;
     if ((result & mask) == 0) {
-      flags |= CPUState::kFlagZero;
+      flags |= kFlagZMask;
     }
 
     // C and V are always cleared for logical operations.
@@ -10009,10 +10009,10 @@ class Interpreter {
 
   bool EvaluateCondition(Decoder::Condition cond) const {
     uint16_t flags = state_->cpu.flags;
-    bool n = flags & CPUState::kFlagNegative;
-    bool z = flags & CPUState::kFlagZero;
-    bool c = flags & CPUState::kFlagCarry;
-    bool v = flags & CPUState::kFlagOverflow;
+    bool n = flags & kFlagNMask;
+    bool z = flags & kFlagZMask;
+    bool c = flags & kFlagCMask;
+    bool v = flags & kFlagVMask;
 
     switch (cond) {
       case Decoder::Condition::kEq:  return z;
