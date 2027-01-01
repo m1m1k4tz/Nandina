@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "berberis/base/checks.h"
+#include "berberis/base/host_rva23_caps.h"
 #include "berberis/guest_state/guest_state_arch.h"
 
 namespace berberis {
@@ -1032,6 +1033,33 @@ LiteTranslator::Register LiteTranslator::ConditionalSelect(ConditionalSelectOpco
                                                            Register src2,
                                                            Condition cond) {
   Register dst = reg_cache_.AllocTemp();
+  if (HostRva23Caps().zicond) {
+    ScopedTemp cond_reg(&reg_cache_);
+    ScopedTemp false_val(&reg_cache_);
+    EmitEvalCondition(cond_reg, cond);
+    switch (opcode) {
+      case ConditionalSelectOpcode::kCsel:
+        as_.Mv(false_val, src2);
+        break;
+      case ConditionalSelectOpcode::kCsinc:
+        as_.Addi(false_val, src2, 1);
+        break;
+      case ConditionalSelectOpcode::kCsinv:
+        as_.Not(false_val, src2);
+        break;
+      case ConditionalSelectOpcode::kCsneg:
+        as_.Neg(false_val, src2);
+        break;
+    }
+    as_.CzeroEqz(dst, src1, cond_reg);
+    as_.CzeroNez(false_val, false_val, cond_reg);
+    as_.Or(dst, dst, false_val);
+    if (!is_64bit) {
+      EmitZext32(dst, dst);
+    }
+    return dst;
+  }
+
   auto* done = as_.MakeLabel();
   auto* take_false = as_.MakeLabel();
 
@@ -1533,21 +1561,41 @@ void LiteTranslator::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a
   if (args.op == Op::kLdar) {
     ScopedTemp dst(&reg_cache_);
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    switch (args.size) {
-      case 0:
-        as_.Lbu(dst, {.base = base, .disp = 0});
-        break;
-      case 1:
-        as_.Lhu(dst, {.base = base, .disp = 0});
-        break;
-      case 2:
-        as_.Lwu(dst, {.base = base, .disp = 0});
-        break;
-      case 3:
-        as_.Ld(dst, {.base = base, .disp = 0});
-        break;
+    if (HostRva23Caps().zalasr) {
+      switch (args.size) {
+        case 0:
+          as_.LbAq(dst, base);
+          as_.Andi(dst, dst, 0xff);
+          break;
+        case 1:
+          as_.LhAq(dst, base);
+          as_.ZextH(dst, dst);
+          break;
+        case 2:
+          as_.LwAq(dst, base);
+          EmitZext32(dst, dst);
+          break;
+        case 3:
+          as_.LdAq(dst, base);
+          break;
+      }
+    } else {
+      switch (args.size) {
+        case 0:
+          as_.Lbu(dst, {.base = base, .disp = 0});
+          break;
+        case 1:
+          as_.Lhu(dst, {.base = base, .disp = 0});
+          break;
+        case 2:
+          as_.Lwu(dst, {.base = base, .disp = 0});
+          break;
+        case 3:
+          as_.Ld(dst, {.base = base, .disp = 0});
+          break;
+      }
+      as_.Fence(0b1111, 0b1111);
     }
-    as_.Fence(0b1111, 0b1111);
     if (args.rt != 31) {
       SetReg(args.rt, dst);
     }
@@ -1556,24 +1604,42 @@ void LiteTranslator::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a
 
   if (args.op == Op::kStlr) {
     Register val = (args.rt == 31) ? as_.zero : GetReg(args.rt);
-    as_.Fence(0b1111, 0b1111);
-    as_.SetRecoveryPoint(MakeRecoveryLabel());
-    switch (args.size) {
-      case 0:
-        as_.Sb(val, {.base = base, .disp = 0});
-        break;
-      case 1:
-        as_.Sh(val, {.base = base, .disp = 0});
-        break;
-      case 2:
-        as_.Sw(val, {.base = base, .disp = 0});
-        break;
-      case 3:
-        as_.Sd(val, {.base = base, .disp = 0});
-        break;
+    if (HostRva23Caps().zalasr) {
+      as_.SetRecoveryPoint(MakeRecoveryLabel());
+      switch (args.size) {
+        case 0:
+          as_.SbRl(val, base);
+          break;
+        case 1:
+          as_.ShRl(val, base);
+          break;
+        case 2:
+          as_.SwRl(val, base);
+          break;
+        case 3:
+          as_.SdRl(val, base);
+          break;
+      }
+    } else {
+      as_.Fence(0b1111, 0b1111);
+      as_.SetRecoveryPoint(MakeRecoveryLabel());
+      switch (args.size) {
+        case 0:
+          as_.Sb(val, {.base = base, .disp = 0});
+          break;
+        case 1:
+          as_.Sh(val, {.base = base, .disp = 0});
+          break;
+        case 2:
+          as_.Sw(val, {.base = base, .disp = 0});
+          break;
+        case 3:
+          as_.Sd(val, {.base = base, .disp = 0});
+          break;
+      }
+      // RCsc ordering: ARM STLR orders before subsequent LDAR.
+      as_.Fence(0b1111, 0b1111);
     }
-    // RCsc ordering: ARM STLR orders before subsequent LDAR.
-    as_.Fence(0b1111, 0b1111);
     return;
   }
 

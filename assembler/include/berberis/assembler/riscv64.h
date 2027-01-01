@@ -62,6 +62,12 @@ class Assembler : public riscv::Assembler<Assembler> {
   constexpr void LrD(Register rd, Register rs1, BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
     BaseAssembler::EmitAtomicInstruction(0x1000'302f, rd, rs1, zero, ord);
   }
+  constexpr void LdAq(Register rd, Register rs1, BaseAssembler::AqRl ord = BaseAssembler::AqRl::kAq) {
+    BaseAssembler::EmitAtomicInstruction(0x3000'302f, rd, rs1, zero, ord);
+  }
+  constexpr void SdRl(Register rs2, Register rs1, BaseAssembler::AqRl ord = BaseAssembler::AqRl::kRl) {
+    BaseAssembler::EmitAtomicInstruction(0x3800'302f, zero, rs1, rs2, ord);
+  }
   constexpr void ScD(Register rd,
                      Register rs2,
                      Register rs1,

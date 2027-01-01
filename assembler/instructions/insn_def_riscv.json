@@ -21,6 +21,8 @@
         "add": { "opcode": "0000_0033", "type": "R-type" },
         "and": { "opcode": "0000_7033", "type": "R-type" },
         "andn": { "opcode": "4000_7033", "type": "R-type" },
+        "czero.eqz": { "opcode": "0e00_5033", "type": "R-type" },
+        "czero.nez": { "opcode": "0e00_7033", "type": "R-type" },
         "div": { "opcode": "0200_4033", "type": "R-type" },
         "divu": { "opcode": "0200_5033", "type": "R-type" },
         "max": { "opcode": "0a00_6033", "type": "R-type" },
@@ -186,8 +188,12 @@
       "encodings": {
         "fmax.d": { "opcode": "2a00_1053", "type": "R-type" },
         "fmax.s": { "opcode": "2800_1053", "type": "R-type" },
+        "fmaxm.d": { "opcode": "2a00_3053", "type": "R-type" },
+        "fmaxm.s": { "opcode": "2800_3053", "type": "R-type" },
         "fmin.d": { "opcode": "2a00_0053", "type": "R-type" },
         "fmin.s": { "opcode": "2800_0053", "type": "R-type" },
+        "fminm.d": { "opcode": "2a00_2053", "type": "R-type" },
+        "fminm.s": { "opcode": "2800_2053", "type": "R-type" },
         "fsgnj.d": { "opcode": "2200_0053", "type": "R-type" },
         "fsgnj.s": { "opcode": "2000_0053", "type": "R-type" },
         "fsgnjn.d": { "opcode": "2200_1053", "type": "R-type" },
@@ -267,7 +273,8 @@
         "fcvt.w.d": { "opcode": "c200_0053", "type": "R-type" },
         "fcvt.w.s": { "opcode": "c000_0053", "type": "R-type" },
         "fcvt.wu.d": { "opcode": "c210_0053", "type": "R-type" },
-        "fcvt.wu.s": { "opcode": "c010_0053", "type": "R-type" }
+        "fcvt.wu.s": { "opcode": "c010_0053", "type": "R-type" },
+        "fcvtmod.w.d": { "opcode": "c280_0053", "type": "R-type" }
       },
       "args": [
         { "class": "GeneralReg", "usage": "def" },

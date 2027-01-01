@@ -130,6 +130,7 @@ set(NANDINA_CORE_SRCS
   base/config_globals.cc
   base/exec_region.cc
   base/format_buffer.cc
+  base/host_rva23_caps.cc
   base/large_mmap.cc
   base/mapped_file_fragment.cc
   base/maps_snapshot.cc
@@ -495,6 +496,8 @@ if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
   set(NANDINA_HOST_TEST_SRCS
     tests/nandina_phase1_host_test.cc
     tests/nandina_phase3_native_bridge_test.cc
+    tests/nandina_phase5_rva23_asm_test.cc
+    tests/nandina_phase5_rva23_lockstep_test.cc
     assembler/rv64_assembler_test.cc
     lite_translator/arm64_to_riscv64/lite_translator_arm64_to_riscv64_lockstep_test.cc
     guest_state/arm64/get_cpu_state_test.cc

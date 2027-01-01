@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "berberis/base/checks.h"
+#include "berberis/base/host_rva23_caps.h"
 #include "berberis/guest_state/guest_state_arch.h"
 
 namespace berberis {
@@ -44,6 +45,43 @@ uint64_t ExpandArmFpImm(uint8_t imm8, bool is_double) {
   }
   uint64_t exp = ((exp_top ^ 1u) << 7) | (exp_top ? 0x7cULL : 0x0ULL) | exp_lo;
   return (sign << 31) | (exp << 23) | (frac << 19);
+}
+
+// Match an IEEE-754 single or double constant against the 32 Zfa FLI table entries.
+int FindZfaFliIndex(uint64_t bits, bool is_double) {
+  struct FliEntry {
+    uint8_t idx;
+    uint32_t f32;
+    uint64_t f64;
+  };
+  static constexpr FliEntry kTable[] = {
+      {0, 0xbf800000u, 0xbff0000000000000ULL},   // -1.0
+      {7, 0x3e000000u, 0x3fc0000000000000ULL},   // 0.125
+      {8, 0x3e800000u, 0x3fd0000000000000ULL},   // 0.25
+      {9, 0x3ea00000u, 0x3fd4000000000000ULL},   // 0.3125
+      {10, 0x3ec00000u, 0x3fd8000000000000ULL},  // 0.375
+      {11, 0x3ee00000u, 0x3fdc000000000000ULL},  // 0.4375
+      {12, 0x3f000000u, 0x3fe0000000000000ULL},  // 0.5
+      {13, 0x3f200000u, 0x3fe4000000000000ULL},  // 0.625
+      {14, 0x3f400000u, 0x3fe8000000000000ULL},  // 0.75
+      {15, 0x3f600000u, 0x3fec000000000000ULL},  // 0.875
+      {16, 0x3f800000u, 0x3ff0000000000000ULL},  // 1.0
+      {17, 0x3fa00000u, 0x3ff4000000000000ULL},  // 1.25
+      {18, 0x3fc00000u, 0x3ff8000000000000ULL},  // 1.5
+      {19, 0x3fe00000u, 0x3ffc000000000000ULL},  // 1.75
+      {20, 0x40000000u, 0x4000000000000000ULL},  // 2.0
+      {21, 0x40200000u, 0x4004000000000000ULL},  // 2.5
+      {22, 0x40400000u, 0x4008000000000000ULL},  // 3.0
+      {23, 0x40800000u, 0x4010000000000000ULL},  // 4.0
+      {24, 0x41000000u, 0x4020000000000000ULL},  // 8.0
+      {25, 0x41800000u, 0x4030000000000000ULL},  // 16.0
+  };
+  for (const auto& entry : kTable) {
+    if (is_double ? (bits == entry.f64) : (bits == entry.f32)) {
+      return entry.idx;
+    }
+  }
+  return -1;
 }
 
 // Check whether an ARM64 SIMD/FP instruction needs FPCR == 0 (default round-to-nearest-even,
@@ -296,6 +334,19 @@ void LiteTranslator::FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ftype) {
   }
   bool is_double = (ftype == 0b01);
   uint64_t bits = ExpandArmFpImm(imm8, is_double);
+  if (HostRva23Caps().zfa) {
+    int fli_idx = FindZfaFliIndex(bits, is_double);
+    if (fli_idx >= 0) {
+      if (is_double) {
+        as_.FliD(kFpTmp0, static_cast<uint8_t>(fli_idx));
+        EmitStoreScalarF64(&as_, rd, kFpTmp0);
+      } else {
+        as_.FliS(kFpTmp0, static_cast<uint8_t>(fli_idx));
+        EmitStoreScalarF32(&as_, rd, kFpTmp0);
+      }
+      return;
+    }
+  }
   int32_t voff = SimdRegOffset(rd);
   as_.Li(Rv64RegisterCache::kScratchReg, static_cast<int64_t>(bits));
   as_.Sd(Rv64RegisterCache::kScratchReg, {.base = Rv64RegisterCache::kStateReg, .disp = voff});
@@ -439,6 +490,27 @@ void LiteTranslator::FpIntConversion(const Decoder::FpIntConvArgs& args) {
       SetReg(args.rd, res);
     }
     as_.Bind(resume);
+    return;
+  }
+
+  // FJCVTZS Wd, Dn (rmode=11, op=110, ftype=01, sf=0) via Zfa fcvtmod.w.d.
+  if (HostRva23Caps().zfa && args.rmode == 0b11 && args.op == 0b110 && args.ftype == 0b01 &&
+      !args.sf) {
+    ScopedTemp res(&reg_cache_);
+    ScopedTemp eq(&reg_cache_);
+    as_.Fld(kFpTmp0,
+            {.base = Rv64RegisterCache::kStateReg, .disp = SimdRegOffset(args.rn)});
+    as_.FcvtmodWD(res, kFpTmp0, Asm::Rounding::kRtz);
+    as_.FcvtDW(kFpTmp1, res, Asm::Rounding::kRne);
+    as_.FeqD(eq, kFpTmp0, kFpTmp1);
+    as_.Slli(eq, eq, kFlagZBit);
+    as_.Sh(eq,
+           {.base = Rv64RegisterCache::kStateReg,
+            .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
+    if (args.rd != 31) {
+      EmitZext32(res, res);
+      SetReg(args.rd, res);
+    }
     return;
   }
 
@@ -803,8 +875,12 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         as_.VxorVV(as_.v3, as_.v1, as_.v2);
         break;
       case Op::kBic:
-        as_.VxorVI(as_.v4, as_.v2, -1);
-        as_.VandVV(as_.v3, as_.v1, as_.v4);
+        if (HostRva23Caps().zvbb) {
+          as_.VandnVV(as_.v3, as_.v1, as_.v2);
+        } else {
+          as_.VxorVI(as_.v4, as_.v2, -1);
+          as_.VandVV(as_.v3, as_.v1, as_.v4);
+        }
         break;
       case Op::kOrn:
         as_.VxorVI(as_.v4, as_.v2, -1);
@@ -1104,8 +1180,91 @@ void LiteTranslator::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs&) {
 void LiteTranslator::AdvSimdPermute(uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, bool) {
   EmitInterpreterFallback(/*ends_region=*/false);
 }
-void LiteTranslator::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs&) {
-  EmitInterpreterFallback(/*ends_region=*/false);
+void LiteTranslator::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+  if (!rvv128_enabled_ || !HostRva23Caps().zvbb || args.is_fp16) {
+    EmitInterpreterFallback(/*ends_region=*/false);
+    return;
+  }
+  using Op = Decoder::AdvSimdTwoRegMiscOpcode;
+  switch (args.opcode) {
+    case Op::kNot:
+      if (args.size != 0b01) {
+        // Only RBIT (size=01) uses Zvbb vbrev.v; NOT (size=00) falls back.
+        EmitInterpreterFallback(/*ends_region=*/false);
+        return;
+      }
+      as_.Vsetivli(as_.zero, args.q ? 16 : 8, Asm::Vsew::kE8);
+      EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+      as_.VbrevV(as_.v2, as_.v1);
+      EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+      return;
+    case Op::kCnt:
+      if (args.size != 0b00) {
+        EmitInterpreterFallback(/*ends_region=*/false);
+        return;
+      }
+      as_.Vsetivli(as_.zero, args.q ? 16 : 8, Asm::Vsew::kE8);
+      EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+      as_.VcpopV(as_.v2, as_.v1);
+      EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+      return;
+    case Op::kClz:
+      if (!EmitNeonVsetivli(&as_, args.size, args.q)) {
+        EmitInterpreterFallback(/*ends_region=*/false);
+        return;
+      }
+      EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+      as_.VclzV(as_.v2, as_.v1);
+      EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+      return;
+    case Op::kRev16:
+      if (args.size != 0b00) {
+        EmitInterpreterFallback(/*ends_region=*/false);
+        return;
+      }
+      as_.Vsetivli(as_.zero, args.q ? 8 : 4, Asm::Vsew::kE16);
+      EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+      as_.Vrev8V(as_.v2, as_.v1);
+      EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+      return;
+    case Op::kRev32:
+      if (args.size == 0b00) {
+        as_.Vsetivli(as_.zero, args.q ? 4 : 2, Asm::Vsew::kE32);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        as_.Vrev8V(as_.v2, as_.v1);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        return;
+      }
+      if (args.size == 0b01) {
+        as_.Vsetivli(as_.zero, args.q ? 4 : 2, Asm::Vsew::kE32);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        as_.VrorVI(as_.v2, as_.v1, 16);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        return;
+      }
+      EmitInterpreterFallback(/*ends_region=*/false);
+      return;
+    case Op::kRev64:
+      if (args.size == 0b00) {
+        as_.Vsetivli(as_.zero, args.q ? 2 : 1, Asm::Vsew::kE64);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        as_.Vrev8V(as_.v2, as_.v1);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        return;
+      }
+      if (args.size == 0b10) {
+        as_.Vsetivli(as_.zero, args.q ? 2 : 1, Asm::Vsew::kE64);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        as_.VrorVI(as_.v2, as_.v1, 32);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        return;
+      }
+      EmitInterpreterFallback(/*ends_region=*/false);
+      return;
+    default:
+      EmitInterpreterFallback(/*ends_region=*/false);
+      return;
+  }
 }
 void LiteTranslator::AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs&) {
   EmitInterpreterFallback(/*ends_region=*/false);
