@@ -1,0 +1,128 @@
+name: RISC-V64 CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-riscv64:
+    name: Cross-Compile & Test (rv64gcv_zba_zbb)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Project Nandina
+        uses: actions/checkout@v4
+
+      - name: Shallow-clone AOSP native_bridge_support (read-only)
+        run: |
+          rm -rf refs/native_bridge_support
+          mkdir -p refs
+          git clone --depth=1 \
+            https://android.googlesource.com/platform/frameworks/libs/native_bridge_support \
+            refs/native_bridge_support
+
+      - name: Install RISC-V64, AArch64 toolchains, GoogleTest, and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            clang \
+            lld \
+            python3 \
+            binutils-riscv64-linux-gnu \
+            gcc-riscv64-linux-gnu \
+            g++-riscv64-linux-gnu \
+            libc6-dev-riscv64-cross \
+            gcc-aarch64-linux-gnu \
+            g++-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            libgtest-dev \
+            qemu-user-static
+
+      - name: Configure CMake (Clang -> riscv64-linux-gnu rv64gcv_zba_zbb)
+        run: |
+          cmake -S . -B build-riscv64 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_ASM_COMPILER=clang \
+            -DCMAKE_C_COMPILER_TARGET=riscv64-linux-gnu \
+            -DCMAKE_CXX_COMPILER_TARGET=riscv64-linux-gnu \
+            -DCMAKE_ASM_COMPILER_TARGET=riscv64-linux-gnu \
+            -DCMAKE_C_FLAGS="-march=rv64gcv_zba_zbb" \
+            -DCMAKE_CXX_FLAGS="-march=rv64gcv_zba_zbb" \
+            -DCMAKE_ASM_FLAGS="-march=rv64gcv_zba_zbb" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
+
+      - name: Build libnandina.so, program runner, host tests, guest JNI .so, and raymarcher
+        run: |
+          cmake --build build-riscv64 --target \
+            nandina \
+            nandina_program_runner_arm64 \
+            nandina_host_tests \
+            nandina_test_guest_jni \
+            raymarcher_arm64
+
+      - name: Verify libnandina.so exports NativeBridgeItf
+        run: |
+          nm -D build-riscv64/libnandina.so | grep -w NativeBridgeItf
+
+      - name: Validate AOSP native_bridge_support RV64 patcher (--self-test & --dry-run)
+        run: |
+          python3 aosp_patches/apply_aosp_riscv64_native_bridge.py \
+            --nandina-dir . \
+            --work-dir build-riscv64/nbs_self_test \
+            --self-test
+          python3 aosp_patches/apply_aosp_riscv64_native_bridge.py \
+            --nbs-dir refs/native_bridge_support \
+            --nandina-dir . \
+            --work-dir build-riscv64/nbs_dry_run \
+            --dry-run
+
+      - name: Run nandina_host_tests under QEMU (NANDINA_RVV=1)
+        run: |
+          NANDINA_RVV=1 qemu-riscv64-static \
+            -L /usr/riscv64-linux-gnu \
+            -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
+            ./build-riscv64/nandina_host_tests
+
+      - name: Run nandina_host_tests under QEMU (NANDINA_RVV=0)
+        run: |
+          NANDINA_RVV=0 qemu-riscv64-static \
+            -L /usr/riscv64-linux-gnu \
+            -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
+            ./build-riscv64/nandina_host_tests
+
+      - name: Run ARM64 raymarcher checksum parity (interpreter vs lite RVV=1 vs lite RVV=0)
+        run: |
+          set -euo pipefail
+
+          QEMU_CMD=(qemu-riscv64-static -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128,zba=true,zbb=true)
+          RUNNER=./build-riscv64/nandina_program_runner_arm64
+          BENCH=./build-riscv64/raymarcher_arm64
+
+          out_interp=$(NANDINA_MODE=interpreter "${QEMU_CMD[@]}" "${RUNNER}" "${BENCH}" --checksum)
+          echo "=== interpreter ==="
+          echo "${out_interp}"
+          ck_interp=$(printf '%s\n' "${out_interp}" | sed -n 's/^CHECKSUM=//p')
+
+          out_rvv1=$(NANDINA_MODE=lite NANDINA_RVV=1 "${QEMU_CMD[@]}" "${RUNNER}" "${BENCH}" --checksum)
+          echo "=== lite (NANDINA_RVV=1) ==="
+          echo "${out_rvv1}"
+          ck_rvv1=$(printf '%s\n' "${out_rvv1}" | sed -n 's/^CHECKSUM=//p')
+
+          out_rvv0=$(NANDINA_MODE=lite NANDINA_RVV=0 "${QEMU_CMD[@]}" "${RUNNER}" "${BENCH}" --checksum)
+          echo "=== lite (NANDINA_RVV=0) ==="
+          echo "${out_rvv0}"
+          ck_rvv0=$(printf '%s\n' "${out_rvv0}" | sed -n 's/^CHECKSUM=//p')
+
+          test -n "${ck_interp}"
+          test "${ck_interp}" = "${ck_rvv1}"
+          test "${ck_interp}" = "${ck_rvv0}"
+          echo "Verified bit-exact framebuffer checksum across all 3 modes: ${ck_interp}"

@@ -353,13 +353,146 @@ add_custom_target(nandina_check_aosp_wiring
   COMMENT "Validating AOSP native_bridge_support RV64 patcher and enable_arm64_to_riscv64.mk wiring"
 )
 
+# Phase 4B: Cross-compiled ARM64 (arm64-v8a) dynamic guest JNI test library
+# (libnandina_test_guest_jni.so) and official CLI raymarcher benchmark
+# (raymarcher_arm64). Built automatically when an AArch64 cross-compiler is
+# available on the build host.
+find_program(NANDINA_AARCH64_CXX
+  NAMES aarch64-linux-gnu-g++
+  NO_CMAKE_FIND_ROOT_PATH
+)
+find_program(NANDINA_AARCH64_CC
+  NAMES aarch64-linux-gnu-gcc
+  NO_CMAKE_FIND_ROOT_PATH
+)
+find_program(NANDINA_HOST_CLANGXX
+  NAMES clang++
+  NO_CMAKE_FIND_ROOT_PATH
+)
+find_program(NANDINA_HOST_LLD
+  NAMES ld.lld
+  NO_CMAKE_FIND_ROOT_PATH
+)
+
+set(NANDINA_TEST_GUEST_JNI_SO "${CMAKE_CURRENT_BINARY_DIR}/libnandina_test_guest_jni.so")
+set(NANDINA_BUILD_TEST_GUEST_JNI OFF)
+
+if(NANDINA_AARCH64_CXX)
+  set(NANDINA_TEST_GUEST_JNI_CMD
+    ${NANDINA_AARCH64_CXX}
+      -std=c++20
+      -O2
+      -shared
+      -fPIC
+      -nostdlib
+      -fno-exceptions
+      -fno-rtti
+      -fno-builtin
+      -Wall
+      -Wextra
+      -Wl,--hash-style=both
+      -Wl,-z,noexecstack
+      -Wl,--allow-shlib-undefined
+      -Wl,-soname,libnandina_test_guest_jni.so
+      -I${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_jni_test_lib_arm64.cc
+      -o ${NANDINA_TEST_GUEST_JNI_SO}
+  )
+  set(NANDINA_BUILD_TEST_GUEST_JNI ON)
+elseif(NANDINA_AARCH64_CC)
+  set(NANDINA_TEST_GUEST_JNI_CMD
+    ${NANDINA_AARCH64_CC}
+      -x c++
+      -std=c++20
+      -O2
+      -shared
+      -fPIC
+      -nostdlib
+      -fno-exceptions
+      -fno-rtti
+      -fno-builtin
+      -Wall
+      -Wextra
+      -Wl,--hash-style=both
+      -Wl,-z,noexecstack
+      -Wl,--allow-shlib-undefined
+      -Wl,-soname,libnandina_test_guest_jni.so
+      -I${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_jni_test_lib_arm64.cc
+      -o ${NANDINA_TEST_GUEST_JNI_SO}
+  )
+  set(NANDINA_BUILD_TEST_GUEST_JNI ON)
+elseif(NANDINA_HOST_CLANGXX AND NANDINA_HOST_LLD AND EXISTS "/usr/aarch64-linux-gnu/include/stdint.h")
+  set(NANDINA_TEST_GUEST_JNI_CMD
+    ${NANDINA_HOST_CLANGXX}
+      --target=aarch64-linux-gnu
+      -fuse-ld=lld
+      -std=c++20
+      -O2
+      -shared
+      -fPIC
+      -nostdlib
+      -fno-exceptions
+      -fno-rtti
+      -fno-builtin
+      -Wall
+      -Wextra
+      -Wl,--hash-style=both
+      -Wl,-z,noexecstack
+      -Wl,--allow-shlib-undefined
+      -Wl,-soname,libnandina_test_guest_jni.so
+      -isystem /usr/aarch64-linux-gnu/include
+      -I${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_jni_test_lib_arm64.cc
+      -o ${NANDINA_TEST_GUEST_JNI_SO}
+  )
+  set(NANDINA_BUILD_TEST_GUEST_JNI ON)
+endif()
+
+if(NANDINA_BUILD_TEST_GUEST_JNI)
+  add_custom_command(
+    OUTPUT ${NANDINA_TEST_GUEST_JNI_SO}
+    COMMAND ${NANDINA_TEST_GUEST_JNI_CMD}
+    DEPENDS
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_jni_test_lib_arm64.cc
+      ${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims/jni.h
+    COMMENT "Cross-compiling freestanding ARM64 dynamic guest JNI library (libnandina_test_guest_jni.so)"
+  )
+  add_custom_target(nandina_test_guest_jni ALL DEPENDS ${NANDINA_TEST_GUEST_JNI_SO})
+else()
+  message(STATUS "AArch64 cross-compiler not found; skipping libnandina_test_guest_jni.so")
+endif()
+
+if(NANDINA_AARCH64_CXX)
+  set(NANDINA_RAYMARCHER_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/raymarcher_arm64")
+  add_custom_command(
+    OUTPUT ${NANDINA_RAYMARCHER_ARM64}
+    COMMAND ${NANDINA_AARCH64_CXX}
+      -std=c++17
+      -O2
+      -static
+      -Wall
+      -Wextra
+      -fno-exceptions
+      -fno-rtti
+      ${CMAKE_CURRENT_SOURCE_DIR}/examples/raymarcher_arm64.cc
+      -o ${NANDINA_RAYMARCHER_ARM64}
+    DEPENDS
+      ${CMAKE_CURRENT_SOURCE_DIR}/examples/raymarcher_arm64.cc
+    COMMENT "Cross-compiling official ARM64 CLI raymarcher benchmark (raymarcher_arm64)"
+  )
+  add_custom_target(raymarcher_arm64 ALL DEPENDS ${NANDINA_RAYMARCHER_ARM64})
+else()
+  message(STATUS "aarch64-linux-gnu-g++ not found; skipping raymarcher_arm64 benchmark target")
+endif()
+
 set(NANDINA_GTEST_DIR "/usr/src/googletest" CACHE PATH "Path to googletest sources")
 if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
   set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
   set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
   add_subdirectory("${NANDINA_GTEST_DIR}" googletest_build EXCLUDE_FROM_ALL)
 
-  add_executable(nandina_host_tests
+  set(NANDINA_HOST_TEST_SRCS
     tests/nandina_phase1_host_test.cc
     tests/nandina_phase3_native_bridge_test.cc
     assembler/rv64_assembler_test.cc
@@ -375,7 +508,20 @@ if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
     base/bit_util_test.cc
     base/format_buffer_test.cc
   )
+  if(NANDINA_BUILD_TEST_GUEST_JNI)
+    list(APPEND NANDINA_HOST_TEST_SRCS
+      tests/nandina_phase4_dynamic_apk_sim_test.cc
+    )
+  endif()
+
+  add_executable(nandina_host_tests ${NANDINA_HOST_TEST_SRCS})
   add_dependencies(nandina_host_tests nandina)
+  if(NANDINA_BUILD_TEST_GUEST_JNI)
+    add_dependencies(nandina_host_tests nandina_test_guest_jni)
+    target_compile_definitions(nandina_host_tests PRIVATE
+      NANDINA_TEST_GUEST_JNI_SO_PATH="${NANDINA_TEST_GUEST_JNI_SO}"
+    )
+  endif()
   set_target_properties(nandina_host_tests PROPERTIES
     BUILD_RPATH "$<TARGET_FILE_DIR:nandina>"
   )

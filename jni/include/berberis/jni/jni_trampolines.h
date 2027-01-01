@@ -47,6 +47,12 @@ JavaVM* GetHostJavaVM();
 
 void InitializeJNI();
 
+#if !defined(__BIONIC__)
+// Standalone host-Linux unit test helper to reset the process-global mock JavaVM
+// binding between independent test cases. Never compiled into AOSP Bionic builds.
+void ResetJavaVMForTesting();
+#endif
+
 }  // namespace berberis
 
 #endif  // BERBERIS_ANDROID_API_JNI_JNI_TRAMPOLINES_H_

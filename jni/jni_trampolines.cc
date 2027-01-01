@@ -668,9 +668,21 @@ void JNIGuestThreadListener(pid_t tid) {
 }  // namespace
 
 void InitializeJNI() {
-  RegisterKnownGuestFunctionWrapper("JNI_OnLoad", WrapGuestJNIOnLoad);
-  CHECK(g_next_guest_thread_exit_listener == nullptr);
-  g_next_guest_thread_exit_listener = RegisterGuestThreadExitListener(JNIGuestThreadListener);
+  static std::once_flag init_once;
+  std::call_once(init_once, []() {
+    RegisterKnownGuestFunctionWrapper("JNI_OnLoad", WrapGuestJNIOnLoad);
+    CHECK(g_next_guest_thread_exit_listener == nullptr);
+    g_next_guest_thread_exit_listener = RegisterGuestThreadExitListener(JNIGuestThreadListener);
+  });
 }
+
+#if !defined(__BIONIC__)
+void ResetJavaVMForTesting() {
+  std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
+  g_host_java_vm = nullptr;
+  g_guest_java_vm = {};
+  std::atomic_store_explicit(&g_java_vm_wrapped, 0U, std::memory_order_release);
+}
+#endif
 
 }  // namespace berberis

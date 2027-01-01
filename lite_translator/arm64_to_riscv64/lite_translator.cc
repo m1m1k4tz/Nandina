@@ -34,6 +34,11 @@ extern "C" void berberis_InterpretSingleInsn(berberis::ThreadState* state);
 namespace berberis {
 
 bool LiteTranslator::HostSupportsRvv128() {
+  if (const char* rvv = std::getenv("NANDINA_RVV")) {
+    if (rvv[0] == '0' && rvv[1] == '\0') {
+      return false;
+    }
+  }
   if (const char* disable = std::getenv("NANDINA_DISABLE_RVV")) {
     if (disable[0] == '1') {
       return false;

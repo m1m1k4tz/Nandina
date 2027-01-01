@@ -1,8 +1,11 @@
 # Project Nandina (`libnandina.so`)
 
-**ARM64 (`arm64-v8a`) → RISC-V64 (`rv64gcv_zba_zbb`) Android NativeBridge and single-pass DynaRec.**
+[![RISC-V64 CI](https://github.com/m1m1k4tz/Nandina/actions/workflows/ci-riscv64.yml/badge.svg)](https://github.com/m1m1k4tz/Nandina/actions/workflows/ci-riscv64.yml)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-Project Nandina enables unmodified 64-bit ARM (`arm64-v8a`) Android applications, JNI libraries, and static/dynamic Linux ELF executables to run on 64-bit RISC-V (`riscv64`) Android devices and Linux hosts. Forked from Digitalis / AOSP Berberis (`android16`), Nandina is licensed under **Apache-2.0** with zero GPL/LGPL dependencies.
+**ARM64 (`arm64-v8a`) → RISC-V64 (`rv64gcv_zba_zbb`) Android NativeBridge and single-pass DynaRec (`v0.1.0`).**
+
+Project Nandina enables unmodified 64-bit ARM (`arm64-v8a`) Android applications, dynamic JNI `.so` libraries, and static/dynamic Linux ELF executables to run on 64-bit RISC-V (`riscv64`) Android devices and Linux hosts. Forked from Digitalis / AOSP Berberis (`android16`), Nandina is licensed under **Apache-2.0** with zero GPL/LGPL dependencies.
 
 ---
 
@@ -19,6 +22,8 @@ Nandina pairs a bit-exact Tier-0 C++ ARM64 interpreter with a single-pass RV64GC
 | **Translation Cache & Dispatch** | `runtime_primitives/`, `code_gen_lib/all_to_riscv64/`, `runtime/` | Two-level atomic `TranslationCache` (`kInterpreted` → `kLiteTranslated`), direct/indirect dispatch chaining (`EmitDirectDispatch` / `EmitIndirectDispatch`), pending-signal checks at region exits, `__riscv_flush_icache` coherency, and `WrapGuestFunction` RV64 trampoline stubs. |
 | **OS, Signals & Threads** | `guest_os_primitives/`, `kernel_api/arm64/` | Guest thread lifecycle, asm-generic ARM64 ↔ RISC-V64 syscall translation, `mprotect`/`munmap` code-cache invalidation, and RV64 `ucontext_t` ↔ ARM64 `sigcontext` signal marshaling. |
 | **NativeBridge, JNI & Proxies** | `native_bridge/`, `jni/`, `proxy_loader/`, `android_api/` | Shared `libnandina.so` exporting `android::NativeBridgeCallbacks NativeBridgeItf`, 229-slot shadow `JNIEnv` / `JavaVM` bridging (AAPCS64 `va_list` `Call*MethodV` → `Call*MethodA` forwarding and `RegisterNatives` guest callback wrapping), 22 NDK proxy libraries (`libberberis_proxy_*`), plus 11 `digitalis_extra_proxy` fast-path trampoline libraries. |
+| **AOSP Integration Kit** | `aosp_patches/` | Automated, idempotent `frameworks/libs/native_bridge_support` RV64 host patcher (`apply_aosp_riscv64_native_bridge.py`), `local_manifest_nandina.xml`, and Soong/`PRODUCT_PACKAGES` validation. |
+| **Benchmarks & Dynamic `.so` Tests** | `examples/`, `tests/` | Self-contained ARM64 24-bit ANSI CLI raymarcher (`examples/raymarcher_arm64.cc`) and freestanding cross-compiled ARM64 `ET_DYN` JNI `.so` simulation (`tests/guest_jni_test_lib_arm64.cc`, `tests/nandina_phase4_dynamic_apk_sim_test.cc`). |
 
 ### Locked RV64 Host Register Map
 
@@ -38,20 +43,32 @@ Translated code runs under a fixed, zero-split register convention shared across
 
 ## Standalone Linux Build & Test (CMake + `qemu-riscv64-static`)
 
-Nandina includes a standalone CMake/Ninja harness for cross-compiling on x86_64/arm64 Linux hosts and running under QEMU user-mode emulation without a full AOSP checkout.
+Nandina includes a standalone CMake/Ninja harness (validated automatically in GitHub Actions via `.github/workflows/ci-riscv64.yml`) for cross-compiling on x86_64/arm64 Linux hosts and running under QEMU user-mode emulation without a full AOSP checkout.
 
-### Prerequisites
+### Prerequisites (Ubuntu 24.04)
 
-- `clang` / `clang++` (LLVM 17+ with `riscv64-linux-gnu` sysroot and `lld`)
-- `cmake` (≥ 3.24), `ninja-build`, `python3`
-- `qemu-riscv64-static` (or `qemu-riscv64`) with RVV 1.0 + `Zba`/`Zbb` support
-- `googletest` sources at `/usr/src/googletest` (override with `-DNANDINA_GTEST_DIR=...`)
-- Read-only `refs/native_bridge_support` checkout for standalone Android shim headers
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  cmake ninja-build clang lld python3 \
+  binutils-riscv64-linux-gnu gcc-riscv64-linux-gnu g++-riscv64-linux-gnu libc6-dev-riscv64-cross \
+  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+  libgtest-dev qemu-user-static
+```
+
+Also place a read-only checkout of AOSP `native_bridge_support` at `refs/native_bridge_support`:
+
+```bash
+mkdir -p refs
+git clone --depth=1 \
+  https://android.googlesource.com/platform/frameworks/libs/native_bridge_support \
+  refs/native_bridge_support
+```
 
 ### Configure & Build
 
 ```bash
-cmake -S . -B build-rv64 -G Ninja \
+cmake -S . -B build-riscv64 -G Ninja \
   -DCMAKE_SYSTEM_NAME=Linux \
   -DCMAKE_SYSTEM_PROCESSOR=riscv64 \
   -DCMAKE_C_COMPILER=clang \
@@ -66,30 +83,58 @@ cmake -S . -B build-rv64 -G Ninja \
   -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
   -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
 
-cmake --build build-rv64 --target nandina nandina_program_runner_arm64 nandina_host_tests
+cmake --build build-riscv64 --target \
+  nandina \
+  nandina_program_runner_arm64 \
+  nandina_host_tests \
+  nandina_test_guest_jni \
+  raymarcher_arm64
 ```
 
 This produces:
-- `build-rv64/libnandina.so` — Shared Android NativeBridge library exporting `NativeBridgeItf` and shadow `JNIEnv`
-- `build-rv64/nandina_program_runner_arm64` — Standalone ARM64 ELF runner
-- `build-rv64/nandina_host_tests` — Phase 1/2/3 unit, assembler, lockstep DynaRec, and `dlopen("libnandina.so")` NativeBridge/JNI test suite
+- `build-riscv64/libnandina.so` — Shared Android NativeBridge library exporting `NativeBridgeItf` and shadow `JNIEnv`
+- `build-riscv64/nandina_program_runner_arm64` — Standalone ARM64 ELF runner
+- `build-riscv64/libnandina_test_guest_jni.so` — Cross-compiled freestanding `arm64-v8a` dynamic `.so` exercising `R_AARCH64_RELATIVE` + `R_AARCH64_JUMP_SLOT`/`GLOB_DAT`, `JNI_OnLoad`, `RegisterNatives`, 128-bit NEON, imported host proxy FMA trampolines, and AAPCS64 `CallIntMethodV`
+- `build-riscv64/raymarcher_arm64` — Official `-O2 -static` ARM64 3D raymarcher benchmark
+- `build-riscv64/nandina_host_tests` — Full Phase 1–4 unit, assembler, lockstep DynaRec, `dlopen("libnandina.so")` NativeBridge/JNI, and dynamic `.so` APK simulation test suite
 
-### Run Tests Under QEMU (`rv64gcv_zba_zbb`)
+### Run Host Tests Under QEMU (`RVV=1` and `RVV=0`)
 
 ```bash
-qemu-riscv64-static \
+# RVV 1.0 vector codegen enabled
+NANDINA_RVV=1 qemu-riscv64-static \
   -L /usr/riscv64-linux-gnu \
   -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
-  ./build-rv64/nandina_host_tests
+  ./build-riscv64/nandina_host_tests
+
+# Scalar/SWAR NEON fallback (RVV disabled)
+NANDINA_RVV=0 qemu-riscv64-static \
+  -L /usr/riscv64-linux-gnu \
+  -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
+  ./build-riscv64/nandina_host_tests
 ```
 
-### Run a Standalone ARM64 Binary
+### Run the Official ARM64 3D Raymarcher Demo & Checksum Benchmark
+
+Render the 24-bit ANSI half-block (`▀`) 3D raymarched scene directly in your terminal through Nandina's RV64GCV DynaRec:
 
 ```bash
 qemu-riscv64-static \
   -L /usr/riscv64-linux-gnu \
   -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
-  ./build-rv64/nandina_program_runner_arm64 /path/to/arm64_binary [args...]
+  ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/raymarcher_arm64
+```
+
+Verify bit-exact framebuffer parity across Tier-0 interpreter, RVV 1.0 DynaRec, and scalar/SWAR DynaRec using `--checksum`:
+
+```bash
+for cfg in "NANDINA_MODE=interpreter" "NANDINA_MODE=lite NANDINA_RVV=1" "NANDINA_MODE=lite NANDINA_RVV=0"; do
+  echo "=== ${cfg} ==="
+  env ${cfg} qemu-riscv64-static \
+    -L /usr/riscv64-linux-gnu \
+    -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
+    ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/raymarcher_arm64 --checksum
+done
 ```
 
 ---
@@ -101,30 +146,36 @@ Nandina accepts `NANDINA_*` environment variables (and Android `nandina.*` / `ro
 | Environment Variable | Android Property | Values / Behavior |
 |---|---|---|
 | `NANDINA_MODE` (`BERBERIS_MODE`) | `nandina.mode` (`berberis.mode`) | `lite` / `lite-only` (default): single-pass RV64 DynaRec.<br>`interpret-only` / `interpreter`: force Tier-0 C++ interpreter only. |
-| `NANDINA_DISABLE_RVV` | — | Set to `1` (or any non-empty value other than `0`) to disable RVV 1.0 vector codegen in `lite_translator/arm64_to_riscv64` and force scalar/SWAR NEON paths (even when `AT_HWCAP` advertises `V` with `vlenb >= 16`). |
+| `NANDINA_RVV` / `NANDINA_DISABLE_RVV` | — | Set `NANDINA_RVV=0` or `NANDINA_DISABLE_RVV=1` to disable RVV 1.0 vector codegen in `lite_translator/arm64_to_riscv64` and force scalar/SWAR NEON paths (even when `AT_HWCAP` advertises `V` with `vlenb >= 16`). Default (`NANDINA_RVV=1`) enables RVV 1.0 when supported by hardware. |
 | `NANDINA_FLAGS` (`BERBERIS_FLAGS`) | `ro.nandina.flags` (`ro.berberis.flags`) | Comma-separated runtime flags, e.g. `disable-ir-check`, `disable-reg-map`, `verbose-translation`, `accurate-sigsegv`, `top-byte-ignore`, `print-translated-addrs`. |
 | `NANDINA_TRACING` (`BERBERIS_TRACING`) | `nandina.tracing` (`berberis.tracing`) | Enable runtime tracing diagnostics. |
 | `NANDINA_PROFILING` (`BERBERIS_PROFILING`) | `nandina.profiling` (`berberis.profiling`) | Enable perf/profiling map output for translated regions. |
-
-Example — compare DynaRec vs. Tier-0 interpreter or test without RVV:
-
-```bash
-# Force scalar/SWAR NEON path (no RVV 1.0 codegen)
-NANDINA_DISABLE_RVV=1 qemu-riscv64-static -L /usr/riscv64-linux-gnu \
-  -cpu rv64,v=true,vlen=128,zba=true,zbb=true ./build-rv64/nandina_host_tests
-
-# Force Tier-0 interpreter only
-NANDINA_MODE=interpret-only qemu-riscv64-static -L /usr/riscv64-linux-gnu \
-  -cpu rv64,v=true,vlen=128,zba=true,zbb=true ./build-rv64/nandina_program_runner_arm64 /path/to/arm64_binary
-```
 
 ---
 
 ## AOSP Integration (`TARGET_ARCH=riscv64`)
 
-Nandina integrates into AOSP 16 as a drop-in replacement for `frameworks/libs/binary_translation` without regressing existing `arm64_to_x86_64` or `riscv64_to_x86_64` targets.
+Nandina integrates into AOSP 16 as a drop-in replacement for `frameworks/libs/binary_translation` without regressing existing `arm64_to_x86_64` or `riscv64_to_x86_64` targets. Because upstream AOSP `frameworks/libs/native_bridge_support` currently lacks `riscv64` host stanzas, Nandina ships a complete, automated AOSP integration kit in `aosp_patches/` (see [`aosp_patches/README.md`](aosp_patches/README.md)).
 
-### 1. Product Board & Device Configuration
+### 1. Drop Nandina Into an AOSP Tree
+
+Copy `aosp_patches/local_manifest_nandina.xml` into `.repo/local_manifests/` and sync, then patch `frameworks/libs/native_bridge_support` for `riscv64` host builds:
+
+```bash
+cp frameworks/libs/binary_translation/aosp_patches/local_manifest_nandina.xml \
+   .repo/local_manifests/nandina.xml
+repo sync -j$(nproc) frameworks/libs/binary_translation
+
+# Dry-run validate against a temporary copy first, then apply in-place:
+python3 frameworks/libs/binary_translation/aosp_patches/apply_aosp_riscv64_native_bridge.py \
+  --nbs-dir frameworks/libs/native_bridge_support \
+  --nandina-dir frameworks/libs/binary_translation \
+  --apply
+```
+
+The patcher is idempotent, never modifies `refs/native_bridge_support` during standalone CMake/CTest runs (`ctest -R nandina_phase4_aosp_wiring_test`), and verifies 100% `PRODUCT_PACKAGES` module resolution against `enable_arm64_to_riscv64.mk`.
+
+### 2. Product Board & Device Configuration
 
 In your RISC-V64 product board makefile (`BoardConfig.mk`), configure ARM64 as the native bridge ABI:
 
@@ -153,7 +204,7 @@ $(call inherit-product, frameworks/libs/binary_translation/enable_arm64_to_riscv
 - `ro.berberis.flags=disable-ir-check`
 - `PRODUCT_PACKAGES += $(BERBERIS_PRODUCT_PACKAGES_ARM64_TO_RISCV64)` — ships `/system/lib64/libnandina.so`, `berberis_program_runner_arm64`, `berberis_program_runner_binfmt_misc_arm64`, `nandina_program_runner_arm64`, all 22 host `riscv64` NDK proxy libraries (`libberberis_proxy_*`, backed by `libnandina.so` + `libberberis_digitalis_extra_proxy_arm64`), `libberberis_exec_region`, guest `arm64` Bionic/system libraries, `libnative_bridge_vdso.so`, `ld.config.arm64.txt`, and `berberis.rc` (`binfmt_misc` registration for `ro.dalvik.vm.isa.arm64=riscv64`).
 
-### 2. Build in AOSP
+### 3. Build in AOSP
 
 ```bash
 source build/envsetup.sh
@@ -167,6 +218,6 @@ Or build the NativeBridge shared library directly:
 m libnandina nandina_program_runner_arm64
 ```
 
-### 3. Crash Reporting & Debugging
+### 4. Crash Reporting & Debugging
 
 On Android, `libnandina.so` exports `berberis_get_cpu_state` (via `libberberis_guest_state_arm64`) so `debuggerd` automatically appends guest ARM64 register state and backtraces to `/data/tombstones/tombstone_*` alongside the host RISC-V64 thread dump.
