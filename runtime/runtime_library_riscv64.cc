@@ -117,7 +117,8 @@ extern "C" {
       // Set state pointer.
       "mv fp, a0\n"  // kStateRegister, kOmitFramePointer
 
-      // Set insn_addr.
+      // Set pinned guest TPIDR_EL0 (s1) and insn_addr (s11).
+      "ld s1, %[Tls](fp)\n"
       "ld s11, %[InsnAddr](fp)\n"
       // Set kInsideGeneratedCode residence.
       "li t1, %[InsideGeneratedCode]\n"
@@ -126,6 +127,7 @@ extern "C" {
       // Jump to entry.
       "jr a1\n"
       ::[InsnAddr] "I"(offsetof(ThreadState, cpu.insn_addr)),
+  [Tls] "I"(offsetof(ThreadState, tls)),
   [Residence] "I"(offsetof(ThreadState, residence)),
   [InsideGeneratedCode] "I"(kInsideGeneratedCode));
   // clang-format on
@@ -149,7 +151,8 @@ extern "C" {
       "call berberis_GetDispatchAddress@plt\n"
       "mv t1, a0\n"
 
-      // Set insn_addr.
+      // Reload pinned guest TPIDR_EL0 (s1) and insn_addr (s11).
+      "ld s1, %[Tls](fp)\n"
       "ld s11, %[InsnAddr](fp)\n"
       // Set kInsideGeneratedCode residence.
       "li t0, %[InsideGeneratedCode]\n"
@@ -157,6 +160,7 @@ extern "C" {
 
       "jr t1\n"
       ::[InsnAddr] "I"(offsetof(berberis::ThreadState, cpu.insn_addr)),
+  [Tls] "I"(offsetof(berberis::ThreadState, tls)),
   [Residence] "I"(offsetof(berberis::ThreadState, residence)),
   [OutsideGeneratedCode] "I"(berberis::kOutsideGeneratedCode),
   [InsideGeneratedCode] "I"(berberis::kInsideGeneratedCode));

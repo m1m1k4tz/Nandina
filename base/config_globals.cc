@@ -176,12 +176,14 @@ std::string ToString(ConfigFlag flag) {
 }
 
 std::bitset<kNumConfigFlags> MakeConfigFlagsSet() {
-  ConfigStr var("BERBERIS_FLAGS", "ro.berberis.flags");
+  ConfigStr nandina_var("NANDINA_FLAGS", "ro.nandina.flags");
+  ConfigStr berberis_var("BERBERIS_FLAGS", "ro.berberis.flags");
+  const char* flags_str = nandina_var.get() ? nandina_var.get() : berberis_var.get();
   std::bitset<kNumConfigFlags> flags_set;
-  if (!var.get()) {
+  if (!flags_str) {
     return flags_set;
   }
-  auto token_vector = Split(var.get(), ",");
+  auto token_vector = Split(flags_str, ",");
   for (const auto& token : token_vector) {
     bool found = false;
     for (int flag = 0; flag < kNumConfigFlags; flag++) {
@@ -224,6 +226,10 @@ const char* GetTracingConfig() {
 }
 
 const char* GetTranslationModeConfig() {
+  static ConfigStr nandina_var("NANDINA_MODE", "nandina.mode");
+  if (nandina_var.get()) {
+    return nandina_var.get();
+  }
   static ConfigStr var("BERBERIS_MODE", "berberis.mode");
   return var.get();
 }

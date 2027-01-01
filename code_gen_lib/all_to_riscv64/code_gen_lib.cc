@@ -87,6 +87,10 @@ void GenTrampolineAdaptor(MachineCode* mc,
     }
   }
 
+  // Reload pinned guest TPIDR_EL0 (s1) in case trampoline modified TLS.
+  as.Ld(as.s1,
+        {.base = rv64i::Assembler::fp,
+         .disp = static_cast<int32_t>(offsetof(ThreadState, tls))});
   // Jump to guest return address (x30 for ARM64).
   as.Ld(as.t0,
         {.base = rv64i::Assembler::fp,
@@ -147,6 +151,14 @@ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register targe
   as->Sh3add(as->t1, as->t1, as->t2);
   as->Ld(as->t1, {.base = rv64i::Assembler::t1, .disp = 0});
 
+  as->Jr(as->t1);
+}
+
+void EmitExitGeneratedCode(rv64i::Assembler* as, rv64i::Assembler::Register target) {
+  if (target != as->s11) {
+    as->Mv(as->s11, target);
+  }
+  as->Li(as->t1, reinterpret_cast<uint64_t>(kEntryExitGeneratedCode));
   as->Jr(as->t1);
 }
 

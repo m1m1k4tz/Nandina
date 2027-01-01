@@ -29,7 +29,7 @@ inline constexpr bool kDependentValueFalse = false;
 
 template <typename T>
 class ImpossibleTypeConst {
-  static_assert(false);
+  static_assert(kDependentTypeFalse<T>);
   static constexpr bool kValue = false;
 };
 
@@ -38,7 +38,7 @@ inline constexpr bool kImpossibleTypeConst = ImpossibleTypeConst<T>::kValue;
 
 template <auto A>
 class ImpossibleValueConst {
-  static_assert(false);
+  static_assert(kDependentValueFalse<A>);
   static constexpr bool kValue = false;
 };
 

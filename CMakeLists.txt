@@ -95,6 +95,7 @@ set(NANDINA_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/intrinsics/include
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api/arm64/include
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/lite_translator/include
   ${CMAKE_CURRENT_SOURCE_DIR}/program_runner/include
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime_primitives/include
@@ -190,6 +191,12 @@ set(NANDINA_CORE_SRCS
   code_gen_lib/all_to_riscv64/code_gen_lib.cc
   code_gen_lib/all_to_riscv64/gen_wrapper.cc
 
+  # lite_translator (arm64_to_riscv64)
+  lite_translator/arm64_to_riscv64/lite_translate_region.cc
+  lite_translator/arm64_to_riscv64/lite_translator.cc
+  lite_translator/arm64_to_riscv64/lite_translator_scalar.cc
+  lite_translator/arm64_to_riscv64/lite_translator_fp_neon.cc
+
   # runtime_primitives
   runtime_primitives/checks_arm64.cc
   runtime_primitives/code_pool.cc
@@ -242,14 +249,17 @@ add_executable(nandina_program_runner_arm64
 )
 target_link_libraries(nandina_program_runner_arm64 PRIVATE nandina_core)
 
-if(EXISTS "/usr/src/googletest/CMakeLists.txt")
+set(NANDINA_GTEST_DIR "/usr/src/googletest" CACHE PATH "Path to googletest sources")
+if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
   set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
   set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-  add_subdirectory(/usr/src/googletest googletest_build EXCLUDE_FROM_ALL)
+  add_subdirectory("${NANDINA_GTEST_DIR}" googletest_build EXCLUDE_FROM_ALL)
 
   enable_testing()
   add_executable(nandina_host_tests
     tests/nandina_phase1_host_test.cc
+    assembler/rv64_assembler_test.cc
+    lite_translator/arm64_to_riscv64/lite_translator_arm64_to_riscv64_lockstep_test.cc
     guest_state/arm64/get_cpu_state_test.cc
     calling_conventions/calling_conventions_riscv64_test.cc
     calling_conventions/calling_conventions_arm64_test.cc

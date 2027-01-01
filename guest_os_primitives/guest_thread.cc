@@ -439,7 +439,7 @@ bool GuestThread::AllocStack(void* stack, size_t stack_size, size_t guard_size) 
 #endif
   // endregion
 
-  if (mprotect(stack_, guard_size_, PROT_NONE) != 0) {
+  if (guard_size_ > 0 && mprotect(stack_, guard_size_, PROT_NONE) != 0) {
     TRACE("failed to protect stack!");
     return false;
   }

@@ -76,6 +76,12 @@ class Assembler : public ::berberis::riscv64::Assembler {
 
 }  // namespace rv64i
 
+namespace rv64 {
+
+using Assembler = ::berberis::rv64i::Assembler;
+
+}  // namespace rv64
+
 }  // namespace berberis
 
 #endif  // BERBERIS_ASSEMBLER_RV64I_H_

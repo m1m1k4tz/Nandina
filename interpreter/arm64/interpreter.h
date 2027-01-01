@@ -8000,9 +8000,7 @@ class Interpreter {
           for (uint8_t i = 0; i < 4; i++) {
             uint16_t h;
             memcpy(&h, reinterpret_cast<const uint8_t*>(&src) + src_off + i * 2, 2);
-            _Float16 hf;
-            memcpy(&hf, &h, 2);
-            float f = static_cast<float>(hf);
+            float f = FpHalfToSingle(h);
             memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &f, 4);
           }
         } else {
@@ -8023,17 +8021,14 @@ class Interpreter {
             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &f, 4);
           }
         } else if (args.size == 0b00) {
-          // FP32 -> FP16 narrow (4 lanes), round-to-nearest-even (the _Float16
-          // conversion matches the JIT's VCVTPS2PH imm8=0). FCVTN2 (Q=1) writes
+          // FP32 -> FP16 narrow (4 lanes), round-to-nearest-even. FCVTN2 (Q=1) writes
           // the high 64 bits and preserves the low half.
           result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
           uint8_t dst_off = args.q ? 8 : 0;
           for (uint8_t i = 0; i < 4; i++) {
             float f;
             memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            _Float16 hf = static_cast<_Float16>(f);
-            uint16_t h;
-            memcpy(&h, &hf, 2);
+            uint16_t h = FpSingleToHalfRN(f);
             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 2, &h, 2);
           }
         } else {
@@ -10141,6 +10136,25 @@ class Interpreter {
 
   template <typename T>
   bool AtomicCAS(void* addr, uint64_t expected, uint64_t desired) {
+#if defined(__riscv) && (__riscv_xlen == 64)
+    if constexpr (sizeof(T) == 4) {
+      int64_t exp_sext = static_cast<int32_t>(expected);
+      int64_t des_val = static_cast<int32_t>(desired);
+      int64_t old_val = 0;
+      uint64_t sc_status = 1;
+      asm volatile(
+          "1:\n"
+          "  lr.w.aqrl %[old], (%[ptr])\n"
+          "  bne %[old], %[exp], 2f\n"
+          "  sc.w.aqrl %[st], %[des], (%[ptr])\n"
+          "  bnez %[st], 1b\n"
+          "2:\n"
+          : [old] "=&r"(old_val), [st] "=&r"(sc_status)
+          : [ptr] "r"(addr), [exp] "r"(exp_sext), [des] "r"(des_val)
+          : "memory");
+      return old_val == exp_sext && sc_status == 0;
+    }
+#endif
     T exp = static_cast<T>(expected);
     T des = static_cast<T>(desired);
     return __atomic_compare_exchange_n(static_cast<T*>(addr), &exp, des,
@@ -10149,6 +10163,25 @@ class Interpreter {
 
   template <typename T>
   uint64_t AtomicCASVal(void* addr, uint64_t expected, uint64_t desired) {
+#if defined(__riscv) && (__riscv_xlen == 64)
+    if constexpr (sizeof(T) == 4) {
+      int64_t exp_sext = static_cast<int32_t>(expected);
+      int64_t des_val = static_cast<int32_t>(desired);
+      int64_t old_val = 0;
+      uint64_t sc_status = 1;
+      asm volatile(
+          "1:\n"
+          "  lr.w.aqrl %[old], (%[ptr])\n"
+          "  bne %[old], %[exp], 2f\n"
+          "  sc.w.aqrl %[st], %[des], (%[ptr])\n"
+          "  bnez %[st], 1b\n"
+          "2:\n"
+          : [old] "=&r"(old_val), [st] "=&r"(sc_status)
+          : [ptr] "r"(addr), [exp] "r"(exp_sext), [des] "r"(des_val)
+          : "memory");
+      return static_cast<uint32_t>(old_val);
+    }
+#endif
     T exp = static_cast<T>(expected);
     T des = static_cast<T>(desired);
     __atomic_compare_exchange_n(static_cast<T*>(addr), &exp, des,

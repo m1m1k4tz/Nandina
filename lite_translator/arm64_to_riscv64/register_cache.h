@@ -1,0 +1,299 @@
+/*
+ * Copyright (C) 2026 Project Nandina
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_RISCV64_REGISTER_CACHE_H_
+#define BERBERIS_LITE_TRANSLATOR_ARM64_TO_RISCV64_REGISTER_CACHE_H_
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "berberis/assembler/rv64i.h"
+#include "berberis/base/checks.h"
+#include "berberis/guest_state/guest_state_arch.h"
+
+namespace berberis {
+
+// Single-pass RV64 register manager for ARM64 -> RV64 lite translation.
+//
+// Locked RV64 register map (see AGENTS.md):
+//   fp (s0)        : ThreadState* (pinned across regions)
+//   s1             : Cached guest TPIDR_EL0 (write-through on MSR TPIDR_EL0)
+//   s11            : Guest insn_addr handoff register across regions
+//   t6             : Assembler / dispatch / recovery scratch
+//   t0..t5         : Fixed 6-register scratch pool (never evicted/allocated to cache)
+//   a0..a7, s2..s10: 17-register LRU cache for ARM64 X0..X30 and SP (guest idx 31)
+class Rv64RegisterCache {
+ public:
+  using Asm = rv64::Assembler;
+  using HostReg = Asm::Register;
+
+  static constexpr HostReg kStateReg = Asm::fp;
+  static constexpr HostReg kTpidrReg = Asm::s1;
+  static constexpr HostReg kInsnAddrReg = Asm::s11;
+  static constexpr HostReg kScratchReg = Asm::t6;
+
+  static constexpr uint8_t kGuestSpIndex = 31;
+  static constexpr uint8_t kNumGuestSlots = 32;  // 0..30 = X0..X30, 31 = SP
+  static constexpr size_t kNumTempRegs = 6;
+  static constexpr size_t kNumCacheRegs = 17;
+
+  struct SavedEntry {
+    uint8_t guest_idx;
+    HostReg host_reg;
+    bool dirty;
+  };
+
+  Rv64RegisterCache(Asm* as, bool enable_reg_mapping)
+      : as_(as), enable_reg_mapping_(enable_reg_mapping) {
+    ResetState();
+  }
+
+  static int32_t GuestSlotOffset(uint8_t guest_idx) {
+    CHECK_LT(guest_idx, kNumGuestSlots);
+    if (guest_idx == kGuestSpIndex) {
+      return static_cast<int32_t>(offsetof(ThreadState, cpu.sp));
+    }
+    return static_cast<int32_t>(offsetof(ThreadState, cpu.x) +
+                                static_cast<size_t>(guest_idx) * sizeof(uint64_t));
+  }
+
+  bool reg_mapping_enabled() const { return enable_reg_mapping_; }
+
+  // Scratch pool management (t0..t5).
+  HostReg AllocTemp() {
+    for (size_t i = 0; i < kNumTempRegs; ++i) {
+      if ((temp_in_use_mask_ & (1u << i)) == 0) {
+        temp_in_use_mask_ |= (1u << i);
+        return kTempRegs[i];
+      }
+    }
+    FATAL("RV64 6-register scratch pool exhausted");
+  }
+
+  void FreeTemp(HostReg reg) {
+    for (size_t i = 0; i < kNumTempRegs; ++i) {
+      if (kTempRegs[i] == reg) {
+        temp_in_use_mask_ &= ~(1u << i);
+        return;
+      }
+    }
+  }
+
+  bool IsTemp(HostReg reg) const {
+    for (size_t i = 0; i < kNumTempRegs; ++i) {
+      if (kTempRegs[i] == reg) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void ResetTemps() { temp_in_use_mask_ = 0; }
+
+  // Returns a host register holding guest X0..X30 or SP (idx 31).
+  // When reg mapping is disabled, loads into a scratch temp register.
+  HostReg GetForRead(uint8_t guest_idx) {
+    CHECK_LT(guest_idx, kNumGuestSlots);
+    if (!enable_reg_mapping_) {
+      HostReg tmp = AllocTemp();
+      as_->Ld(tmp, {.base = kStateReg, .disp = GuestSlotOffset(guest_idx)});
+      return tmp;
+    }
+    int slot = FindCacheSlot(guest_idx);
+    if (slot >= 0) {
+      entries_[slot].last_use = ++clock_;
+      return kCacheRegs[slot];
+    }
+    int victim = AllocCacheSlot();
+    entries_[victim].guest_idx = guest_idx;
+    entries_[victim].dirty = false;
+    entries_[victim].last_use = ++clock_;
+    as_->Ld(kCacheRegs[victim], {.base = kStateReg, .disp = GuestSlotOffset(guest_idx)});
+    return kCacheRegs[victim];
+  }
+
+  // Writes `value` into guest X0..X30 or SP (idx 31).
+  void SetGuestReg(uint8_t guest_idx, HostReg value) {
+    CHECK_LT(guest_idx, kNumGuestSlots);
+    if (!enable_reg_mapping_) {
+      as_->Sd(value, {.base = kStateReg, .disp = GuestSlotOffset(guest_idx)});
+      return;
+    }
+    int slot = FindCacheSlot(guest_idx);
+    if (slot < 0) {
+      slot = AllocCacheSlot();
+      entries_[slot].guest_idx = guest_idx;
+    }
+    entries_[slot].dirty = true;
+    entries_[slot].last_use = ++clock_;
+    HostReg dst = kCacheRegs[slot];
+    if (dst != value) {
+      as_->Mv(dst, value);
+    }
+  }
+
+  // Returns a cached host register for writing directly (avoids loading old value).
+  HostReg AcquireForWrite(uint8_t guest_idx) {
+    CHECK_LT(guest_idx, kNumGuestSlots);
+    CHECK(enable_reg_mapping_);
+    int slot = FindCacheSlot(guest_idx);
+    if (slot < 0) {
+      slot = AllocCacheSlot();
+      entries_[slot].guest_idx = guest_idx;
+    }
+    entries_[slot].dirty = true;
+    entries_[slot].last_use = ++clock_;
+    return kCacheRegs[slot];
+  }
+
+  // Write back all dirty cached guest registers without evicting them.
+  void FlushDirty() {
+    if (!enable_reg_mapping_) {
+      return;
+    }
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (entries_[i].guest_idx != kInvalidGuest && entries_[i].dirty) {
+        as_->Sd(kCacheRegs[i], {.base = kStateReg, .disp = GuestSlotOffset(entries_[i].guest_idx)});
+        entries_[i].dirty = false;
+      }
+    }
+  }
+
+  // Write back all dirty cached guest registers and invalidate the cache.
+  void FlushAll() {
+    FlushDirty();
+    InvalidateAll();
+  }
+
+  void InvalidateAll() {
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      entries_[i].guest_idx = kInvalidGuest;
+      entries_[i].dirty = false;
+      entries_[i].last_use = 0;
+    }
+    clock_ = 0;
+  }
+
+  // Snapshot helpers for out-of-line slowpaths (e.g. FP NaN / non-default FPCR fallback)
+  // that must flush dirty guest GPRs before calling the C++ interpreter and reload
+  // currently mapped GPRs before jumping back to the hot path, WITHOUT disturbing
+  // the compiler's live cache state on the hot fallthrough path.
+  std::vector<SavedEntry> CaptureMappedEntries() const {
+    std::vector<SavedEntry> result;
+    if (!enable_reg_mapping_) {
+      return result;
+    }
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (entries_[i].guest_idx != kInvalidGuest) {
+        result.push_back({entries_[i].guest_idx, kCacheRegs[i], entries_[i].dirty});
+      }
+    }
+    return result;
+  }
+
+  void EmitFlushEntries(const std::vector<SavedEntry>& entries) {
+    for (const auto& e : entries) {
+      if (e.dirty) {
+        as_->Sd(e.host_reg, {.base = kStateReg, .disp = GuestSlotOffset(e.guest_idx)});
+      }
+    }
+  }
+
+  void EmitReloadEntries(const std::vector<SavedEntry>& entries) {
+    for (const auto& e : entries) {
+      as_->Ld(e.host_reg, {.base = kStateReg, .disp = GuestSlotOffset(e.guest_idx)});
+    }
+  }
+
+  // Marks all currently mapped cache entries dirty (used if an inline sequence
+  // didn't go through SetGuestReg).
+  void MarkAllMappedClean() {
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      entries_[i].dirty = false;
+    }
+  }
+
+ private:
+  static constexpr uint8_t kInvalidGuest = 0xff;
+
+  struct CacheEntry {
+    uint8_t guest_idx = kInvalidGuest;
+    bool dirty = false;
+    uint32_t last_use = 0;
+  };
+
+  static constexpr std::array<HostReg, kNumTempRegs> kTempRegs = {
+      Asm::t0, Asm::t1, Asm::t2, Asm::t3, Asm::t4, Asm::t5,
+  };
+
+  static constexpr std::array<HostReg, kNumCacheRegs> kCacheRegs = {
+      Asm::a0, Asm::a1, Asm::a2, Asm::a3, Asm::a4, Asm::a5, Asm::a6, Asm::a7,
+      Asm::s2, Asm::s3, Asm::s4, Asm::s5, Asm::s6, Asm::s7, Asm::s8, Asm::s9,
+      Asm::s10,
+  };
+
+  void ResetState() {
+    temp_in_use_mask_ = 0;
+    InvalidateAll();
+  }
+
+  int FindCacheSlot(uint8_t guest_idx) const {
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (entries_[i].guest_idx == guest_idx) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  int AllocCacheSlot() {
+    // Prefer an empty slot first.
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (entries_[i].guest_idx == kInvalidGuest) {
+        return static_cast<int>(i);
+      }
+    }
+    // Otherwise evict the least-recently-used slot, spilling if dirty.
+    size_t lru = 0;
+    uint32_t best_use = entries_[0].last_use;
+    for (size_t i = 1; i < kNumCacheRegs; ++i) {
+      if (entries_[i].last_use < best_use) {
+        best_use = entries_[i].last_use;
+        lru = i;
+      }
+    }
+    if (entries_[lru].dirty) {
+      as_->Sd(kCacheRegs[lru],
+              {.base = kStateReg, .disp = GuestSlotOffset(entries_[lru].guest_idx)});
+    }
+    entries_[lru].guest_idx = kInvalidGuest;
+    entries_[lru].dirty = false;
+    entries_[lru].last_use = 0;
+    return static_cast<int>(lru);
+  }
+
+  Asm* as_;
+  bool enable_reg_mapping_;
+  uint32_t temp_in_use_mask_ = 0;
+  uint32_t clock_ = 0;
+  std::array<CacheEntry, kNumCacheRegs> entries_{};
+};
+
+}  // namespace berberis
+
+#endif  // BERBERIS_LITE_TRANSLATOR_ARM64_TO_RISCV64_REGISTER_CACHE_H_

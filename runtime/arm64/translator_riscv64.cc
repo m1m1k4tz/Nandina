@@ -16,20 +16,48 @@
 
 #include "translator.h"
 
+#include <cstring>
+
+#include "berberis/assembler/machine_code.h"
 #include "berberis/base/checks.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/interpreter/arm64/interpreter.h"
+#include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
+#include "berberis/runtime_primitives/recovery_code.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
 
+namespace {
+
+bool UseInterpreterOnlyMode() {
+  if (const char* mode = GetTranslationModeConfig()) {
+    if (std::strcmp(mode, "interpret-only") == 0 || std::strcmp(mode, "interpreter") == 0) {
+      return true;
+    }
+    if (std::strcmp(mode, "lite") == 0 || std::strcmp(mode, "lite-only") == 0) {
+      return false;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 void InitTranslatorArch() {
   ClaimHostFaultSignals();
+}
+
+extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_InterpretSingleInsn(
+    ThreadState* state) {
+  InterpretInsn(state);
 }
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
@@ -49,10 +77,35 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
     return;
   }
 
-  // Phase 1 baseline: dispatch to Tier-0 interpreter until Phase 2's
-  // lite_translator/arm64_to_riscv64 is wired in.
+  if (UseInterpreterOnlyMode()) {
+    cache->SetTranslatedAndUnlock(
+        pc, entry, first_insn_size, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+    return;
+  }
+
+  MachineCode machine_code;
+  LiteTranslateParams params;
+  params.enable_reg_mapping = !IsConfigFlagSet(kDisableRegMap);
+  auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
+  if (!success || stop_pc <= pc) {
+    cache->SetTranslatedAndUnlock(
+        pc, entry, first_insn_size, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+    return;
+  }
+
+  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
+  if (host_code == kNullHostCodeAddr) {
+    cache->SetTranslatedAndUnlock(
+        pc, entry, first_insn_size, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+    return;
+  }
+
   cache->SetTranslatedAndUnlock(
-      pc, entry, first_insn_size, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+      pc,
+      entry,
+      static_cast<uint32_t>(stop_pc - pc),
+      GuestCodeEntry::Kind::kLiteTranslated,
+      HostCodePiece{host_code, machine_code.install_size()});
 }
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(

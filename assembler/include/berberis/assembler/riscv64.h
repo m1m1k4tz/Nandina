@@ -55,6 +55,74 @@ class Assembler : public riscv::Assembler<Assembler> {
 // Instructions.
 #include "berberis/assembler/gen_assembler_riscv64-inl.h"  // NOLINT generated file!
 
+  // Alias matching Zba mnemonic naming alongside generated AddUW.
+  constexpr void AddUw(Register rd, Register rs1, Register rs2) { AddUW(rd, rs1, rs2); }
+
+  // RV64A 64-bit atomic memory instructions (LR.D / SC.D / AMO*.D).
+  constexpr void LrD(Register rd, Register rs1, BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x1000'302f, rd, rs1, zero, ord);
+  }
+  constexpr void ScD(Register rd,
+                     Register rs2,
+                     Register rs1,
+                     BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x1800'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoswapD(Register rd,
+                          Register rs2,
+                          Register rs1,
+                          BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x0800'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoaddD(Register rd,
+                         Register rs2,
+                         Register rs1,
+                         BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x0000'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoxorD(Register rd,
+                         Register rs2,
+                         Register rs1,
+                         BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x2000'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoandD(Register rd,
+                         Register rs2,
+                         Register rs1,
+                         BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x6000'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoorD(Register rd,
+                        Register rs2,
+                        Register rs1,
+                        BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x4000'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmominD(Register rd,
+                         Register rs2,
+                         Register rs1,
+                         BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0x8000'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmomaxD(Register rd,
+                         Register rs2,
+                         Register rs1,
+                         BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0xa000'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmominuD(Register rd,
+                          Register rs2,
+                          Register rs1,
+                          BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0xc000'302f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmomaxuD(Register rd,
+                          Register rs2,
+                          Register rs1,
+                          BaseAssembler::AqRl ord = BaseAssembler::AqRl::kNone) {
+    BaseAssembler::EmitAtomicInstruction(0xe000'302f, rd, rs1, rs2, ord);
+  }
+
  private:
   Assembler() = delete;
   Assembler(const Assembler&) = delete;
@@ -79,7 +147,10 @@ constexpr inline void Assembler::Li32(Register dest, int32_t imm32) {
 
 constexpr inline void Assembler::Li(Register dest, int64_t imm64) {
   int32_t imm32 = static_cast<int32_t>(imm64);
-  if (static_cast<int64_t>(imm32) == imm64) {
+  // On RV64, LUI sign-extends bit 31. Values in [0x7fff'f800, 0x7fff'ffff] wrap the
+  // upper 20 bits to 0x8000'0000 in Li32(), which sign-extends to 0xffff'ffff'8000'0000!
+  // Route those through the 64-bit path instead so bit 31..63 stay zero.
+  if (static_cast<int64_t>(imm32) == imm64 && imm64 < 0x7fff'f800LL) {
     Li32(dest, imm32);
   } else {
     // Perform calculations on unsigned type to avoid undefined behavior.

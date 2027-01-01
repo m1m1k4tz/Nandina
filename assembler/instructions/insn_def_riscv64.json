@@ -25,13 +25,30 @@
         "mulw": { "opcode": "0200_003b", "type": "R-type" },
         "remuw": { "opcode": "0200_703b", "type": "R-type" },
         "remw": { "opcode": "0200_603b", "type": "R-type" },
+        "rolw": { "opcode": "6000_103b", "type": "R-type" },
         "rorw": { "opcode": "6000_503b", "type": "R-type" },
+        "sh1add.uw": { "opcode": "2000_203b", "type": "R-type" },
+        "sh2add.uw": { "opcode": "2000_403b", "type": "R-type" },
+        "sh3add.uw": { "opcode": "2000_603b", "type": "R-type" },
         "sllw": { "opcode": "0000_103b", "type": "R-type" },
         "subw": { "opcode": "4000_003b", "type": "R-type" }
       },
       "args": [
         { "class": "GeneralReg", "usage": "def" },
         { "class": "GeneralReg", "usage": "use" },
+        { "class": "GeneralReg", "usage": "use" }
+      ]
+    },
+    {
+      "encodings": {
+        "clzw": { "opcode": "6000_101b", "type": "R-type" },
+        "cpopw": { "opcode": "6020_101b", "type": "R-type" },
+        "ctzw": { "opcode": "6010_101b", "type": "R-type" },
+        "rev8": { "opcode": "6b80_5013", "type": "R-type" },
+        "zext.h": { "opcode": "0800_403b", "type": "R-type" }
+      },
+      "args": [
+        { "class": "GeneralReg", "usage": "def" },
         { "class": "GeneralReg", "usage": "use" }
       ]
     },
@@ -57,6 +74,7 @@
         "bexti": { "opcode": "4800_5013", "type": "I-type" },
         "rori": { "opcode": "6000_5013", "type": "I-type" },
         "slli": { "opcode": "0000_1013", "type": "I-type" },
+        "slli.uw": { "opcode": "0800_101b", "type": "I-type" },
         "srai": { "opcode": "4000_5013", "type": "I-type" },
         "srli": { "opcode": "0000_5013", "type": "I-type" }
       },
@@ -90,6 +108,24 @@
         { "class": "GeneralReg", "usage": "def" },
         { "class": "FpReg", "usage": "use" },
         { "class": "Rm", "usage": "use" }
+      ]
+    },
+    {
+      "encodings": {
+        "fmv.x.d": { "opcode": "e200_0053", "type": "R-type" }
+      },
+      "args": [
+        { "class": "GeneralReg", "usage": "def" },
+        { "class": "FpReg", "usage": "use" }
+      ]
+    },
+    {
+      "encodings": {
+        "fmv.d.x": { "opcode": "f200_0053", "type": "R-type" }
+      },
+      "args": [
+        { "class": "FpReg", "usage": "def" },
+        { "class": "GeneralReg", "usage": "use" }
       ]
     },
     {

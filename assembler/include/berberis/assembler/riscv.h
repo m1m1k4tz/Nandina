@@ -874,6 +874,496 @@ class Assembler : public AssemblerBase {
   // Instructions.
 #include "berberis/assembler/gen_assembler_common_riscv-inl.h"  // NOLINT generated file!
 
+  // Atomic ordering flags for LR/SC/AMO instructions (bits [26:25]).
+  enum class AqRl : uint8_t {
+    kNone = 0b00,
+    kRl = 0b01,
+    kAq = 0b10,
+    kAqRl = 0b11,
+  };
+
+  // RVV 1.0 vector configuration enums.
+  enum class Vsew : uint8_t {
+    kE8 = 0b000,
+    kE16 = 0b001,
+    kE32 = 0b010,
+    kE64 = 0b011,
+  };
+
+  enum class Vlmul : uint8_t {
+    kM1 = 0b000,
+    kM2 = 0b001,
+    kM4 = 0b010,
+    kM8 = 0b011,
+    kMf8 = 0b101,
+    kMf4 = 0b110,
+    kMf2 = 0b111,
+  };
+
+  enum class Vta : uint8_t {
+    kTu = 0,
+    kTa = 1,
+  };
+
+  enum class Vma : uint8_t {
+    kMu = 0,
+    kMa = 1,
+  };
+
+  enum class VMask : uint8_t {
+    kMasked = 0,
+    kUnmasked = 1,
+  };
+
+  static constexpr uint32_t EncodeVtype(Vsew sew,
+                                        Vlmul lmul = Vlmul::kM1,
+                                        Vta ta = Vta::kTa,
+                                        Vma ma = Vma::kMa) {
+    return (static_cast<uint32_t>(ma) << 7) | (static_cast<uint32_t>(ta) << 6) |
+           (static_cast<uint32_t>(sew) << 3) | static_cast<uint32_t>(lmul);
+  }
+
+  // Fences & system instructions.
+  constexpr void Fence(uint8_t pred = 0b1111, uint8_t succ = 0b1111) {
+    Emit32(0x0000'000f | ((static_cast<uint32_t>(pred) & 0xf) << 24) |
+           ((static_cast<uint32_t>(succ) & 0xf) << 20));
+  }
+  constexpr void FenceI() { Emit32(0x0000'100f); }
+  constexpr void FenceTso() { Emit32(0x8330'000f); }
+  constexpr void Nop() { Addi(zero, zero, 0); }
+  constexpr void Ebreak() { Emit32(0x0010'0073); }
+  constexpr void Ecall() { Emit32(0x0000'0073); }
+  constexpr void Pause() { Emit32(0x0100'000f); }
+
+  // Floating-point pseudoinstructions & CSR helpers.
+  constexpr void FmvS(FpRegister rd, FpRegister rs) { FsgnjS(rd, rs, rs); }
+  constexpr void FabsS(FpRegister rd, FpRegister rs) { FsgnjxS(rd, rs, rs); }
+  constexpr void FnegS(FpRegister rd, FpRegister rs) { FsgnjnS(rd, rs, rs); }
+  constexpr void FmvD(FpRegister rd, FpRegister rs) { FsgnjD(rd, rs, rs); }
+  constexpr void FabsD(FpRegister rd, FpRegister rs) { FsgnjxD(rd, rs, rs); }
+  constexpr void FnegD(FpRegister rd, FpRegister rs) { FsgnjnD(rd, rs, rs); }
+  constexpr void Frrm(Register rd) { Csrrs(rd, Csr::kFrm, zero); }
+  constexpr void Fsrm(Register rd, Register rs) { Csrrw(rd, Csr::kFrm, rs); }
+  constexpr void Frflags(Register rd) { Csrrs(rd, Csr::kFFlags, zero); }
+  constexpr void Fsflags(Register rd, Register rs) { Csrrw(rd, Csr::kFFlags, rs); }
+  constexpr void Frcsr(Register rd) { Csrrs(rd, Csr::kFCsr, zero); }
+  constexpr void Fscsr(Register rd, Register rs) { Csrrw(rd, Csr::kFCsr, rs); }
+
+  // RV32FD/RV64FD fused multiply-add instructions (R4-type).
+  constexpr void FmaddS(FpRegister rd,
+                        FpRegister rs1,
+                        FpRegister rs2,
+                        FpRegister rs3,
+                        Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0000'0043>(rd, rs1, rs2, rs3, rm);
+  }
+  constexpr void FmsubS(FpRegister rd,
+                        FpRegister rs1,
+                        FpRegister rs2,
+                        FpRegister rs3,
+                        Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0000'0047>(rd, rs1, rs2, rs3, rm);
+  }
+  constexpr void FnmsubS(FpRegister rd,
+                         FpRegister rs1,
+                         FpRegister rs2,
+                         FpRegister rs3,
+                         Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0000'004b>(rd, rs1, rs2, rs3, rm);
+  }
+  constexpr void FnmaddS(FpRegister rd,
+                         FpRegister rs1,
+                         FpRegister rs2,
+                         FpRegister rs3,
+                         Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0000'004f>(rd, rs1, rs2, rs3, rm);
+  }
+  constexpr void FmaddD(FpRegister rd,
+                        FpRegister rs1,
+                        FpRegister rs2,
+                        FpRegister rs3,
+                        Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0200'0043>(rd, rs1, rs2, rs3, rm);
+  }
+  constexpr void FmsubD(FpRegister rd,
+                        FpRegister rs1,
+                        FpRegister rs2,
+                        FpRegister rs3,
+                        Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0200'0047>(rd, rs1, rs2, rs3, rm);
+  }
+  constexpr void FnmsubD(FpRegister rd,
+                         FpRegister rs1,
+                         FpRegister rs2,
+                         FpRegister rs3,
+                         Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0200'004b>(rd, rs1, rs2, rs3, rm);
+  }
+  constexpr void FnmaddD(FpRegister rd,
+                         FpRegister rs1,
+                         FpRegister rs2,
+                         FpRegister rs3,
+                         Rounding rm = Rounding::kDyn) {
+    EmitR4TypeInstruction<0x0200'004f>(rd, rs1, rs2, rs3, rm);
+  }
+
+  // RV32A 32-bit atomic memory instructions (LR.W / SC.W / AMO*.W).
+  constexpr void LrW(Register rd, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x1000'202f, rd, rs1, zero, ord);
+  }
+  constexpr void ScW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x1800'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoswapW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x0800'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoaddW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x0000'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoxorW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x2000'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoandW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x6000'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmoorW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x4000'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmominW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0x8000'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmomaxW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0xa000'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmominuW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0xc000'202f, rd, rs1, rs2, ord);
+  }
+  constexpr void AmomaxuW(Register rd, Register rs2, Register rs1, AqRl ord = AqRl::kNone) {
+    EmitAtomicInstruction(0xe000'202f, rd, rs1, rs2, ord);
+  }
+
+  // RVV 1.0 configuration instructions (OP-V, opcode 0x57, funct3=111).
+  constexpr void Vsetvli(Register rd,
+                         Register rs1,
+                         Vsew sew,
+                         Vlmul lmul = Vlmul::kM1,
+                         Vta ta = Vta::kTa,
+                         Vma ma = Vma::kMa) {
+    uint32_t zimm11 = EncodeVtype(sew, lmul, ta, ma) & 0x7ff;
+    Emit32(0x0000'7057 | (zimm11 << 20) |
+           (static_cast<uint32_t>(rs1.GetPhysicalIndex()) << 15) |
+           (static_cast<uint32_t>(rd.GetPhysicalIndex()) << 7));
+  }
+  constexpr void Vsetivli(Register rd,
+                          uint8_t uimm5,
+                          Vsew sew,
+                          Vlmul lmul = Vlmul::kM1,
+                          Vta ta = Vta::kTa,
+                          Vma ma = Vma::kMa) {
+    CHECK_LT(uimm5, 32);
+    uint32_t zimm10 = EncodeVtype(sew, lmul, ta, ma) & 0x3ff;
+    Emit32(0xc000'7057 | (zimm10 << 20) | (static_cast<uint32_t>(uimm5 & 0x1f) << 15) |
+           (static_cast<uint32_t>(rd.GetPhysicalIndex()) << 7));
+  }
+  constexpr void Vsetvl(Register rd, Register rs1, Register rs2) {
+    Emit32(0x8000'7057 | (static_cast<uint32_t>(rs2.GetPhysicalIndex()) << 20) |
+           (static_cast<uint32_t>(rs1.GetPhysicalIndex()) << 15) |
+           (static_cast<uint32_t>(rd.GetPhysicalIndex()) << 7));
+  }
+
+  // RVV 1.0 unit-stride vector loads (LOAD-FP, opcode 0x07) & stores (STORE-FP, opcode 0x27).
+  constexpr void Vle8V(VRegister vd, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x07, 0b000, vd, rs1, vm);
+  }
+  constexpr void Vle16V(VRegister vd, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x07, 0b101, vd, rs1, vm);
+  }
+  constexpr void Vle32V(VRegister vd, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x07, 0b110, vd, rs1, vm);
+  }
+  constexpr void Vle64V(VRegister vd, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x07, 0b111, vd, rs1, vm);
+  }
+  constexpr void Vse8V(VRegister vs3, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x27, 0b000, vs3, rs1, vm);
+  }
+  constexpr void Vse16V(VRegister vs3, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x27, 0b101, vs3, rs1, vm);
+  }
+  constexpr void Vse32V(VRegister vs3, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x27, 0b110, vs3, rs1, vm);
+  }
+  constexpr void Vse64V(VRegister vs3, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecMem(0x27, 0b111, vs3, rs1, vm);
+  }
+
+  // RVV 1.0 whole-register moves / broadcasts / scalar-vector moves.
+  constexpr void VmvVV(VRegister vd, VRegister vs1) {
+    EmitVecOp(0b010111, VMask::kUnmasked, 0, vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmvVX(VRegister vd, Register rs1) {
+    EmitVecOp(0b010111, VMask::kUnmasked, 0, rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VmvVI(VRegister vd, int8_t simm5) {
+    CHECK_GE(simm5, -16);
+    CHECK_LE(simm5, 15);
+    EmitVecOp(0b010111, VMask::kUnmasked, 0, static_cast<uint8_t>(simm5) & 0x1f, 0b011,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VmvXS(Register rd, VRegister vs2) {
+    EmitVecOp(0b010000, VMask::kUnmasked, vs2.GetPhysicalIndex(), 0, 0b010, rd.GetPhysicalIndex());
+  }
+  constexpr void VmvSX(VRegister vd, Register rs1) {
+    EmitVecOp(0b010000, VMask::kUnmasked, 0, rs1.GetPhysicalIndex(), 0b110, vd.GetPhysicalIndex());
+  }
+  constexpr void VfmvFS(FpRegister fd, VRegister vs2) {
+    EmitVecOp(0b010000, VMask::kUnmasked, vs2.GetPhysicalIndex(), 0, 0b001, fd.GetPhysicalIndex());
+  }
+  constexpr void VfmvSF(VRegister vd, FpRegister fs1) {
+    EmitVecOp(0b010000, VMask::kUnmasked, 0, fs1.GetPhysicalIndex(), 0b101, vd.GetPhysicalIndex());
+  }
+  constexpr void VfmvVF(VRegister vd, FpRegister fs1) {
+    EmitVecOp(0b010111, VMask::kUnmasked, 0, fs1.GetPhysicalIndex(), 0b101, vd.GetPhysicalIndex());
+  }
+
+  // RVV 1.0 integer vector arithmetic, logic, shifts, min/max, mul, saturating ops.
+  constexpr void VaddVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VaddVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000000, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VaddVI(VRegister vd, VRegister vs2, int8_t simm5, VMask vm = VMask::kUnmasked) {
+    CHECK_GE(simm5, -16);
+    CHECK_LE(simm5, 15);
+    EmitVecOp(0b000000, vm, vs2.GetPhysicalIndex(), static_cast<uint8_t>(simm5) & 0x1f, 0b011,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VsubVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000010, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VsubVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000010, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VrsubVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000011, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VrsubVI(VRegister vd, VRegister vs2, int8_t simm5, VMask vm = VMask::kUnmasked) {
+    CHECK_GE(simm5, -16);
+    CHECK_LE(simm5, 15);
+    EmitVecOp(0b000011, vm, vs2.GetPhysicalIndex(), static_cast<uint8_t>(simm5) & 0x1f, 0b011,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VminuVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VminVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000101, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmaxuVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000110, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmaxVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000111, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VandVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001001, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VandVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001001, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VorVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001010, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VorVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001010, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VxorVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001011, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VxorVI(VRegister vd, VRegister vs2, int8_t simm5, VMask vm = VMask::kUnmasked) {
+    CHECK_GE(simm5, -16);
+    CHECK_LE(simm5, 15);
+    EmitVecOp(0b001011, vm, vs2.GetPhysicalIndex(), static_cast<uint8_t>(simm5) & 0x1f, 0b011,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VmulVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100101, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VmaccVV(VRegister vd, VRegister vs1, VRegister vs2, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101101, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VnmsacVV(VRegister vd, VRegister vs1, VRegister vs2, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101111, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VsllVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100101, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VsllVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100101, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VsllVI(VRegister vd, VRegister vs2, uint8_t uimm5, VMask vm = VMask::kUnmasked) {
+    CHECK_LT(uimm5, 32);
+    EmitVecOp(0b100101, vm, vs2.GetPhysicalIndex(), uimm5 & 0x1f, 0b011, vd.GetPhysicalIndex());
+  }
+  constexpr void VsrlVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VsrlVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101000, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VsrlVI(VRegister vd, VRegister vs2, uint8_t uimm5, VMask vm = VMask::kUnmasked) {
+    CHECK_LT(uimm5, 32);
+    EmitVecOp(0b101000, vm, vs2.GetPhysicalIndex(), uimm5 & 0x1f, 0b011, vd.GetPhysicalIndex());
+  }
+  constexpr void VsraVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101001, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VsraVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101001, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b100, vd.GetPhysicalIndex());
+  }
+  constexpr void VsraVI(VRegister vd, VRegister vs2, uint8_t uimm5, VMask vm = VMask::kUnmasked) {
+    CHECK_LT(uimm5, 32);
+    EmitVecOp(0b101001, vm, vs2.GetPhysicalIndex(), uimm5 & 0x1f, 0b011, vd.GetPhysicalIndex());
+  }
+
+  // RVV 1.0 saturating arithmetic (sets vxsat on saturation).
+  constexpr void VsadduVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VsaddVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100001, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VssubuVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100010, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VssubVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100011, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+
+  // RVV 1.0 integer vector compares (write mask register vd).
+  constexpr void VmseqVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmsneVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011001, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmsltuVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011010, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmsltVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011011, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmsleuVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmsleVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011101, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VmsgtuVI(VRegister vd, VRegister vs2, int8_t simm5, VMask vm = VMask::kUnmasked) {
+    CHECK_GE(simm5, -16);
+    CHECK_LE(simm5, 15);
+    EmitVecOp(0b011110, vm, vs2.GetPhysicalIndex(), static_cast<uint8_t>(simm5) & 0x1f, 0b011,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VmsgtVI(VRegister vd, VRegister vs2, int8_t simm5, VMask vm = VMask::kUnmasked) {
+    CHECK_GE(simm5, -16);
+    CHECK_LE(simm5, 15);
+    EmitVecOp(0b011111, vm, vs2.GetPhysicalIndex(), static_cast<uint8_t>(simm5) & 0x1f, 0b011,
+              vd.GetPhysicalIndex());
+  }
+
+  // RVV 1.0 merge (select using mask v0: vm=0!).
+  constexpr void VmergeVVM(VRegister vd, VRegister vs2, VRegister vs1) {
+    EmitVecOp(0b010111, VMask::kMasked, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VmergeVIM(VRegister vd, VRegister vs2, int8_t simm5) {
+    CHECK_GE(simm5, -16);
+    CHECK_LE(simm5, 15);
+    EmitVecOp(0b010111, VMask::kMasked, vs2.GetPhysicalIndex(), static_cast<uint8_t>(simm5) & 0x1f,
+              0b011, vd.GetPhysicalIndex());
+  }
+
+  // RVV 1.0 permute & slide instructions.
+  constexpr void VrgatherVV(VRegister vd,
+                            VRegister vs2,
+                            VRegister vs1,
+                            VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b000, vd.GetPhysicalIndex());
+  }
+  constexpr void VrgatherVI(VRegister vd,
+                            VRegister vs2,
+                            uint8_t uimm5,
+                            VMask vm = VMask::kUnmasked) {
+    CHECK_LT(uimm5, 32);
+    EmitVecOp(0b001100, vm, vs2.GetPhysicalIndex(), uimm5 & 0x1f, 0b011, vd.GetPhysicalIndex());
+  }
+  constexpr void VslideupVI(VRegister vd,
+                            VRegister vs2,
+                            uint8_t uimm5,
+                            VMask vm = VMask::kUnmasked) {
+    CHECK_LT(uimm5, 32);
+    EmitVecOp(0b001110, vm, vs2.GetPhysicalIndex(), uimm5 & 0x1f, 0b011, vd.GetPhysicalIndex());
+  }
+  constexpr void VslidedownVI(VRegister vd,
+                              VRegister vs2,
+                              uint8_t uimm5,
+                              VMask vm = VMask::kUnmasked) {
+    CHECK_LT(uimm5, 32);
+    EmitVecOp(0b001111, vm, vs2.GetPhysicalIndex(), uimm5 & 0x1f, 0b011, vd.GetPhysicalIndex());
+  }
+
+  // RVV 1.0 floating-point vector arithmetic & compares (OPFVV, funct3=001).
+  constexpr void VfaddVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfsubVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000010, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfmulVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfdivVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b100000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfminVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfmaxVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b000110, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfsgnjVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfsgnjnVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001001, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfsgnjxVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b001010, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfmaccVV(VRegister vd, VRegister vs1, VRegister vs2, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfnmsacVV(VRegister vd, VRegister vs1, VRegister vs2, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b101111, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VfsqrtV(VRegister vd, VRegister vs2, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b010011, vm, vs2.GetPhysicalIndex(), 0, 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VmfeqVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011000, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VmfleVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011001, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VmfltVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011011, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+  constexpr void VmfneVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0b011100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
+  }
+
  protected:
   // Information about operands.
   template <typename OperandType, typename = void>
@@ -921,16 +1411,16 @@ class Assembler : public AssemblerBase {
     static constexpr uint32_t kMask = 0x0000'0f80;
   };
 
-  template <>
-  class OperandInfo<ConditionOperand> {
+  template <typename Enable>
+  class OperandInfo<ConditionOperand, Enable> {
    public:
     static constexpr bool IsImmediate = false;
     static constexpr uint8_t kOffset = 12;
     static constexpr uint32_t kMask = 0x0000'7000;
   };
 
-  template <>
-  class OperandInfo<RoundingOperand> {
+  template <typename Enable>
+  class OperandInfo<RoundingOperand, Enable> {
    public:
     static constexpr bool IsImmediate = false;
     static constexpr uint8_t kOffset = 12;
@@ -1090,6 +1580,67 @@ class Assembler : public AssemblerBase {
                             ArgumentsType1&& argument1,
                             ArgumentsType2&& argument2) {
     return EmitInstruction<kOpcode, 0xfe00'707f>(Rd(argument0), Rs1(argument1), Rs2(argument2));
+  }
+
+  template <uint32_t kOpcode,
+            typename ArgumentsType0,
+            typename ArgumentsType1,
+            typename ArgumentsType2>
+  void EmitRTypeInstruction(ArgumentsType0&& argument0,
+                            ArgumentsType1&& argument1,
+                            ArgumentsType2&& argument2,
+                            Rounding argument3) {
+    return EmitInstruction<kOpcode, 0xfe00'007f>(
+        Rd(argument0), Rs1(argument1), Rs2(argument2), Rm(argument3));
+  }
+
+  template <uint32_t kOpcode,
+            typename ArgumentsType0,
+            typename ArgumentsType1,
+            typename ArgumentsType2,
+            typename ArgumentsType3>
+  void EmitR4TypeInstruction(ArgumentsType0&& argument0,
+                             ArgumentsType1&& argument1,
+                             ArgumentsType2&& argument2,
+                             ArgumentsType3&& argument3,
+                             Rounding argument4) {
+    return EmitInstruction<kOpcode, 0x0600'007f>(
+        Rd(argument0), Rs1(argument1), Rs2(argument2), Rs3(argument3), Rm(argument4));
+  }
+
+  constexpr void EmitAtomicInstruction(uint32_t base_opcode,
+                                       Register rd,
+                                       Register rs1,
+                                       Register rs2,
+                                       AqRl ord) {
+    Emit32(base_opcode | (static_cast<uint32_t>(ord) << 25) |
+           (static_cast<uint32_t>(rs2.GetPhysicalIndex()) << 20) |
+           (static_cast<uint32_t>(rs1.GetPhysicalIndex()) << 15) |
+           (static_cast<uint32_t>(rd.GetPhysicalIndex()) << 7));
+  }
+
+  constexpr void EmitVecMem(uint8_t opcode,
+                            uint8_t width,
+                            VRegister vd_vs3,
+                            Register rs1,
+                            VMask vm) {
+    Emit32(static_cast<uint32_t>(opcode) | (static_cast<uint32_t>(vd_vs3.GetPhysicalIndex()) << 7) |
+           (static_cast<uint32_t>(width & 0x7) << 12) |
+           (static_cast<uint32_t>(rs1.GetPhysicalIndex()) << 15) |
+           (static_cast<uint32_t>(vm) << 25));
+  }
+
+  constexpr void EmitVecOp(uint8_t funct6,
+                           VMask vm,
+                           uint8_t vs2,
+                           uint8_t vs1_or_imm,
+                           uint8_t funct3,
+                           uint8_t vd) {
+    Emit32(0x57U | (static_cast<uint32_t>(vd & 0x1f) << 7) |
+           (static_cast<uint32_t>(funct3 & 0x7) << 12) |
+           (static_cast<uint32_t>(vs1_or_imm & 0x1f) << 15) |
+           (static_cast<uint32_t>(vs2 & 0x1f) << 20) | (static_cast<uint32_t>(vm) << 25) |
+           (static_cast<uint32_t>(funct6 & 0x3f) << 26));
   }
 
   template <uint32_t kOpcode, typename ArgumentsType0, typename OperandType>
