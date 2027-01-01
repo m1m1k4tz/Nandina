@@ -3371,8 +3371,20 @@ class Interpreter {
     constexpr uint64_t kCacheLine = 64;
     GuestAddr addr = state_->cpu.x[rt];
     GuestAddr line = addr & ~(kCacheLine - 1);
-    InvalidateGuestRange(line, line + kCacheLine);
+    GuestAddr end = (line <= std::numeric_limits<GuestAddr>::max() - kCacheLine)
+                        ? (line + kCacheLine)
+                        : std::numeric_limits<GuestAddr>::max();
+    InvalidateGuestRange(line, end);
   }
+
+  // IC IALLU / IC IALLUIS — invalidate all cached guest translations.
+  void IcIallu() {
+    InvalidateGuestRange(0, std::numeric_limits<GuestAddr>::max());
+  }
+
+  // ISB — Tier-0 fetches every instruction directly from guest memory, so no
+  // host pipeline flush is needed here; JIT tiers perform an unchained exit.
+  void InstructionSynchronizationBarrier() {}
 
   void Undefined() {
     UndefinedInsn(GetInsnAddr());

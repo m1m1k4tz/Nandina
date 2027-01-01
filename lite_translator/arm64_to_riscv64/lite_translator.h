@@ -154,7 +154,9 @@ class LiteTranslator {
   void Msr(SystemReg sysreg, Register src);
   void Nop();
   void DataMemoryBarrier();
+  void InstructionSynchronizationBarrier();
   void IcIvau(uint8_t rt);
+  void IcIallu();
   void Undefined();
 
   // Scalar memory & atomics.

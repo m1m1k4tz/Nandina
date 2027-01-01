@@ -58,9 +58,11 @@ FlagBehavior ClassifyInsnFlags(uint32_t insn) {
       return FlagBehavior::kNone;
     }
     if ((insn & 0xffff'f0ffu) == 0xd503'30bfu ||  // DMB
-        (insn & 0xffff'f0ffu) == 0xd503'309fu ||  // DSB
-        (insn & 0xffff'f0ffu) == 0xd503'30dfu) {  // ISB
+        (insn & 0xffff'f0ffu) == 0xd503'309fu) {  // DSB
       return FlagBehavior::kNone;
+    }
+    if ((insn & 0xffff'f0ffu) == 0xd503'30dfu) {  // ISB (unchained region exit)
+      return FlagBehavior::kExit;
     }
     // MRS/MSR TPIDR_EL0: safe, does not touch NZCV.
     if ((insn & 0xffff'ffe0u) == 0xd53b'd040u || (insn & 0xffff'ffe0u) == 0xd51b'd040u) {

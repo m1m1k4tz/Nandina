@@ -187,7 +187,9 @@ class Recorder {
   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { h = "DataProc3Src"; }
   void Nop() { h = "Nop"; }
   void DataMemoryBarrier() { h = "DataMemoryBarrier"; }
+  void InstructionSynchronizationBarrier() { h = "InstructionSynchronizationBarrier"; }
   void IcIvau(uint8_t) { h = "IcIvau"; }
+  void IcIallu() { h = "IcIallu"; }
   void MteDataProc(const Decoder::MteDataProcArgs&) { h = "MteDataProc"; }
   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { h = "MteLoadStore"; }
   void FpIntConversion(const Decoder::FpIntConvArgs&) { h = "FpIntConversion"; }

@@ -2433,9 +2433,12 @@ class Decoder {
         // speculation/trace barriers — all remain NOPs.
         const bool is_dmb = (op2 == 0b101);
         const bool is_dsb = (op2 == 0b100);
+        const bool is_isb = (op2 == 0b110);
         const uint8_t barrier_type = crm & 0b11;  // 11=full, 00=reserved(full), 10=ST, 01=LD
         if ((is_dmb || is_dsb) && (barrier_type == 0b11 || barrier_type == 0b00)) {
           insn_consumer_->DataMemoryBarrier();
+        } else if (is_isb) {
+          insn_consumer_->InstructionSynchronizationBarrier();
         } else {
           insn_consumer_->Nop();
         }
@@ -2465,15 +2468,18 @@ class Decoder {
     if (op0 == 0b01 && l == 0) {
       // IC IVAU, Xt — Instruction Cache Invalidate by VA to Point of Unification
       // (op1=011, CRn=0111, CRm=0101, op2=001). This is how ARM64 user-space
-      // signals self-modified code: a JIT (e.g. PCRE2/sljit) writes new code and
-      // issues IC IVAU per cache line. A binary translator MUST invalidate its
-      // translation cache for that address, otherwise it keeps running a stale
-      // translation of the previous code. (On riscv64 the equivalent is the
-      // riscv_flush_icache syscall; ARM64 has no such syscall.) All other cache
-      // maintenance (DC, IC IALLU, TLB) is safe to NOP for a shared-memory
-      // in-process translator.
+      // signals self-modified code: a JIT (e.g. V8/Hermes/LuaJIT/Mono/Flutter)
+      // writes new code and issues IC IVAU per cache line. A binary translator
+      // MUST invalidate its translation cache for that address, otherwise it
+      // keeps running a stale translation of the previous code.
       if (op1 == 0b011 && crn == 0b0111 && crm == 0b0101 && op2 == 0b001) {
         insn_consumer_->IcIvau(rt);
+        return;
+      }
+      // IC IALLU (op1=000, CRn=0111, CRm=0101, op2=000) and
+      // IC IALLUIS (op1=000, CRn=0111, CRm=0001, op2=000): full I-cache invalidation.
+      if (op1 == 0b000 && crn == 0b0111 && (crm == 0b0101 || crm == 0b0001) && op2 == 0b000) {
+        insn_consumer_->IcIallu();
         return;
       }
       insn_consumer_->Nop();

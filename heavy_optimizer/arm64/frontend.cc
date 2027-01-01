@@ -3947,6 +3947,10 @@ void HeavyOptimizerFrontend::IcIvau(uint8_t rt) {
   UNUSED_ARGS(rt);
 }
 
+void HeavyOptimizerFrontend::IcIallu() {
+  UndefinedReturningVoid();
+}
+
 // AND/ORR/EOR/BIC/ORN/EON (shifted register), including ANDS/BICS/TST. `invert`
 // selects the BIC/ORN/EON variants (src2 is bitwise-inverted before the op).
 // x86 AND clears CF and OF, so ANDS materializes NZCV with C=0 and V=0.

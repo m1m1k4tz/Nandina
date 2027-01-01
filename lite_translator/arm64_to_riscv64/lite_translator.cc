@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #if defined(__riscv) && defined(__linux__)
 #include <sys/auxv.h>
@@ -32,6 +33,23 @@
 extern "C" void berberis_InterpretSingleInsn(berberis::ThreadState* state);
 
 namespace berberis {
+
+namespace {
+
+void InvalidateGuestCacheLine(GuestAddr addr) {
+  constexpr GuestAddr kCacheLine = 64;
+  GuestAddr line = addr & ~(kCacheLine - 1);
+  GuestAddr end = (line <= std::numeric_limits<GuestAddr>::max() - kCacheLine)
+                      ? (line + kCacheLine)
+                      : std::numeric_limits<GuestAddr>::max();
+  InvalidateGuestRange(line, end);
+}
+
+void InvalidateAllGuestCode() {
+  InvalidateGuestRange(0, std::numeric_limits<GuestAddr>::max());
+}
+
+}  // namespace
 
 bool LiteTranslator::HostSupportsRvv128() {
   if (const char* rvv = std::getenv("NANDINA_RVV")) {
@@ -160,7 +178,7 @@ void LiteTranslator::EmitDeferredStubs() {
     as_.Bind(rec.label);
     reg_cache_.EmitFlushEntries(rec.mapped_entries);
     as_.Li(Rv64RegisterCache::kInsnAddrReg, rec.insn_pc);
-    as_.Li(as_.t1, reinterpret_cast<uint64_t>(kEntryInterpret));
+    as_.Li(as_.t1, reinterpret_cast<uint64_t>(kEntryExitGeneratedCode));
     as_.Jr(as_.t1);
   }
 }
@@ -503,8 +521,73 @@ void LiteTranslator::DataMemoryBarrier() {
   as_.Fence(0b1111, 0b1111);
 }
 
-void LiteTranslator::IcIvau(uint8_t /*rt*/) {
-  EmitInterpreterFallback(/*ends_region=*/true);
+void LiteTranslator::InstructionSynchronizationBarrier() {
+  // Exit the translated region via unchained dispatch (EmitIndirectDispatch) so
+  // subsequent fetches always re-probe TranslationCache and never remain inside
+  // a pre-invalidated trace after self-modifying code.
+  as_.Li(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
+  ExitRegionIndirect(Rv64RegisterCache::kInsnAddrReg);
+}
+
+void LiteTranslator::IcIvau(uint8_t rt) {
+  if (rt == 31) {
+    // IC IVAU, XZR is a no-op (matches ARM64 interpreter contract).
+    return;
+  }
+  Register addr = GetReg(rt);
+  as_.Mv(Rv64RegisterCache::kScratchReg, addr);
+  reg_cache_.FlushAll();
+
+  as_.Li(as_.t0, pc_);
+  as_.Sd(as_.t0,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))});
+  as_.Li(as_.t0, static_cast<int64_t>(kOutsideGeneratedCode));
+  as_.Sb(as_.t0,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
+
+  as_.Mv(as_.a0, Rv64RegisterCache::kScratchReg);
+  as_.Li(as_.t0, reinterpret_cast<uint64_t>(&InvalidateGuestCacheLine));
+  as_.Jalr(as_.t0);
+
+  as_.Ld(Rv64RegisterCache::kTpidrReg,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, tls))});
+  as_.Li(as_.t0, static_cast<int64_t>(kInsideGeneratedCode));
+  as_.Sb(as_.t0,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
+
+  as_.Li(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
+  ExitRegionIndirect(Rv64RegisterCache::kInsnAddrReg);
+}
+
+void LiteTranslator::IcIallu() {
+  reg_cache_.FlushAll();
+
+  as_.Li(as_.t0, pc_);
+  as_.Sd(as_.t0,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))});
+  as_.Li(as_.t0, static_cast<int64_t>(kOutsideGeneratedCode));
+  as_.Sb(as_.t0,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
+
+  as_.Li(as_.t0, reinterpret_cast<uint64_t>(&InvalidateAllGuestCode));
+  as_.Jalr(as_.t0);
+
+  as_.Ld(Rv64RegisterCache::kTpidrReg,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, tls))});
+  as_.Li(as_.t0, static_cast<int64_t>(kInsideGeneratedCode));
+  as_.Sb(as_.t0,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
+
+  as_.Li(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
+  ExitRegionIndirect(Rv64RegisterCache::kInsnAddrReg);
 }
 
 void LiteTranslator::Undefined() {

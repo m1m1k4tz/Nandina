@@ -483,8 +483,45 @@ if(NANDINA_AARCH64_CXX)
     COMMENT "Cross-compiling official ARM64 CLI raymarcher benchmark (raymarcher_arm64)"
   )
   add_custom_target(raymarcher_arm64_target ALL DEPENDS ${NANDINA_RAYMARCHER_ARM64})
+
+  set(NANDINA_MINIJIT_SMC_TEST_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/guest_minijit_smc_test_arm64")
+  add_custom_command(
+    OUTPUT ${NANDINA_MINIJIT_SMC_TEST_ARM64}
+    COMMAND ${NANDINA_AARCH64_CXX}
+      -std=c++17
+      -O2
+      -static
+      -Wall
+      -Wextra
+      -fno-exceptions
+      -fno-rtti
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_minijit_smc_test_arm64.cc
+      -o ${NANDINA_MINIJIT_SMC_TEST_ARM64}
+    DEPENDS
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_minijit_smc_test_arm64.cc
+    COMMENT "Cross-compiling ARM64 mini-JIT SMC & guard-page trap test (guest_minijit_smc_test_arm64)"
+  )
+  add_custom_target(guest_minijit_smc_test_arm64_target ALL
+    DEPENDS ${NANDINA_MINIJIT_SMC_TEST_ARM64}
+  )
+
+  add_test(
+    NAME nandina_phase5_minijit_smc_test_interpreter
+    COMMAND nandina_program_runner_arm64 "${NANDINA_MINIJIT_SMC_TEST_ARM64}"
+  )
+  set_tests_properties(nandina_phase5_minijit_smc_test_interpreter PROPERTIES
+    ENVIRONMENT "NANDINA_MODE=interpreter"
+  )
+
+  add_test(
+    NAME nandina_phase5_minijit_smc_test_lite
+    COMMAND nandina_program_runner_arm64 "${NANDINA_MINIJIT_SMC_TEST_ARM64}"
+  )
+  set_tests_properties(nandina_phase5_minijit_smc_test_lite PROPERTIES
+    ENVIRONMENT "NANDINA_MODE=lite"
+  )
 else()
-  message(STATUS "aarch64-linux-gnu-g++ not found; skipping raymarcher_arm64 benchmark target")
+  message(STATUS "aarch64-linux-gnu-g++ not found; skipping raymarcher_arm64 and guest_minijit_smc_test_arm64 targets")
 endif()
 
 set(NANDINA_GTEST_DIR "/usr/src/googletest" CACHE PATH "Path to googletest sources")

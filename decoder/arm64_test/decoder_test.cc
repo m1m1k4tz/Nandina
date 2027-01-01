@@ -281,7 +281,9 @@ class Recorder {
   void DataProc3Src(const Decoder::DataProc3SrcArgs&) { name = "DataProc3Src"; }
   void Nop() { name = "Nop"; }
   void DataMemoryBarrier() { name = "DataMemoryBarrier"; }
+  void InstructionSynchronizationBarrier() { name = "InstructionSynchronizationBarrier"; }
   void IcIvau(uint8_t) { name = "IcIvau"; }
+  void IcIallu() { name = "IcIallu"; }
   void MteDataProc(const Decoder::MteDataProcArgs&) { name = "MteDataProc"; }
   void MteLoadStore(const Decoder::MteLoadStoreArgs&) { name = "MteLoadStore"; }
   void FpIntConversion(const Decoder::FpIntConvArgs&) { name = "FpIntConversion"; }

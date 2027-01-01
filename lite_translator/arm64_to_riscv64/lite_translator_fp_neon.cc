@@ -1213,9 +1213,9 @@ void LiteTranslator::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& arg
         EmitInterpreterFallback(/*ends_region=*/false);
         return;
       }
-      EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+      EmitLoadVReg(&as_, as_.v1, args.rn, args.size);
       as_.VclzV(as_.v2, as_.v1);
-      EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+      EmitStoreVReg(&as_, as_.v2, args.rd, args.size, args.q);
       return;
     case Op::kRev16:
       if (args.size != 0b00) {
@@ -1223,23 +1223,23 @@ void LiteTranslator::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& arg
         return;
       }
       as_.Vsetivli(as_.zero, args.q ? 8 : 4, Asm::Vsew::kE16);
-      EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+      EmitLoadVReg(&as_, as_.v1, args.rn, 1);
       as_.Vrev8V(as_.v2, as_.v1);
-      EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+      EmitStoreVReg(&as_, as_.v2, args.rd, 1, args.q);
       return;
     case Op::kRev32:
       if (args.size == 0b00) {
         as_.Vsetivli(as_.zero, args.q ? 4 : 2, Asm::Vsew::kE32);
-        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 2);
         as_.Vrev8V(as_.v2, as_.v1);
-        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 2, args.q);
         return;
       }
       if (args.size == 0b01) {
         as_.Vsetivli(as_.zero, args.q ? 4 : 2, Asm::Vsew::kE32);
-        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 2);
         as_.VrorVI(as_.v2, as_.v1, 16);
-        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 2, args.q);
         return;
       }
       EmitInterpreterFallback(/*ends_region=*/false);
@@ -1247,16 +1247,16 @@ void LiteTranslator::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& arg
     case Op::kRev64:
       if (args.size == 0b00) {
         as_.Vsetivli(as_.zero, args.q ? 2 : 1, Asm::Vsew::kE64);
-        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 3);
         as_.Vrev8V(as_.v2, as_.v1);
-        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 3, args.q);
         return;
       }
       if (args.size == 0b10) {
         as_.Vsetivli(as_.zero, args.q ? 2 : 1, Asm::Vsew::kE64);
-        EmitLoadVReg(&as_, as_.v1, args.rn, 0);
+        EmitLoadVReg(&as_, as_.v1, args.rn, 3);
         as_.VrorVI(as_.v2, as_.v1, 32);
-        EmitStoreVReg(&as_, as_.v2, args.rd, 0, args.q);
+        EmitStoreVReg(&as_, as_.v2, args.rd, 3, args.q);
         return;
       }
       EmitInterpreterFallback(/*ends_region=*/false);

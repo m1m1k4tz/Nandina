@@ -186,6 +186,7 @@ class HeavyOptimizerFrontend {
   // DMB/DSB full barrier: lowers to MFENCE (x86 TSO lacks StoreLoad ordering).
   // The store-only/load-only barrier variants are NOPed in the decoder.
   void DataMemoryBarrier();
+  void InstructionSynchronizationBarrier() {}
 
   //
   // Immediate-form data processing.
@@ -344,6 +345,7 @@ class HeavyOptimizerFrontend {
   void Msr(Decoder::SystemReg sysreg, Register src);
 
   void IcIvau(uint8_t rt);
+  void IcIallu();
 
   //
   // Register-form data processing.

@@ -356,8 +356,15 @@ class SemanticsPlayer {
   // DMB/DSB full barrier (SY/ISH/...): a StoreLoad fence the host must honor.
   void DataMemoryBarrier() { listener_->DataMemoryBarrier(); }
 
+  // ISB — Instruction Synchronization Barrier; JIT tiers terminate the region
+  // with an unchained dispatch so subsequent fetches observe SMC invalidations.
+  void InstructionSynchronizationBarrier() { listener_->InstructionSynchronizationBarrier(); }
+
   // IC IVAU, Xt — invalidate the translation cache for the modified code line.
   void IcIvau(uint8_t rt) { listener_->IcIvau(rt); }
+
+  // IC IALLU / IC IALLUIS — invalidate all cached translations.
+  void IcIallu() { listener_->IcIallu(); }
 
   void Undefined() { listener_->Undefined(); }
 

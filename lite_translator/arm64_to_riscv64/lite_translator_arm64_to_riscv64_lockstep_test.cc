@@ -34,6 +34,7 @@
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/runtime_library.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 #include "lite_translator/arm64_to_riscv64/lite_translator.h"
 
 namespace berberis {
@@ -684,6 +685,127 @@ TEST(LiteTranslatorRv64LockstepTest, RandomizedScalarFuzzer) {
     code.push_back(kArm64Ret);
     RunLockstepBlock(code, init);
   }
+}
+
+TEST(LiteTranslatorRv64LockstepTest, IcIvauAndIsbSelfModifyingCode) {
+  constexpr uint32_t kIcIvauX0 = 0xd50b'7520u;    // ic ivau, x0
+  constexpr uint32_t kIcIvauXzr = 0xd50b'753fu;   // ic ivau, xzr
+  constexpr uint32_t kIcIallu = 0xd508'751fu;     // ic iallu
+  constexpr uint32_t kIsb = 0xd503'3fdfu;         // isb sy
+  constexpr uint32_t kDsbIsh = 0xd503'3b9fu;      // dsb ish
+
+  alignas(64) uint32_t target_a[2] = {
+      EncAddSubImm(false, false, false, 7, 0, 0),  // add w0, w0, #7
+      kArm64Ret,
+  };
+  alignas(64) uint32_t target_b[2] = {
+      EncAddSubImm(false, false, false, 9, 0, 0),  // add w0, w0, #9
+      kArm64Ret,
+  };
+
+  TranslationCache* cache = TranslationCache::GetInstance();
+  auto install_dummy = [&](GuestAddr pc, uint32_t guest_size) {
+    cache->InvalidateGuestRange(pc, pc + guest_size);
+    GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
+    ASSERT_NE(entry, nullptr);
+    cache->SetTranslatedAndUnlock(
+        pc, entry, guest_size, GuestCodeEntry::Kind::kLiteTranslated,
+        HostCodePiece{kEntryExitGeneratedCode, 4});
+    ASSERT_NE(cache->GetHostCodePtr(pc)->load(), kEntryNotTranslated);
+  };
+
+  const GuestAddr pc_a = ToGuestAddr(target_a);
+  const GuestAddr pc_b = ToGuestAddr(target_b);
+  ASSERT_NE(pc_a & ~GuestAddr{63}, pc_b & ~GuestAddr{63});
+
+  // 1) IC IVAU, X0 invalidates only target_a's 64-byte line and terminates region at pc + 4.
+  {
+    install_dummy(pc_a, sizeof(target_a));
+    install_dummy(pc_b, sizeof(target_b));
+
+    alignas(16) uint32_t flush_seq[] = {
+        kIcIvauXzr,  // must be ignored (no-op, does not end region)
+        kIcIvauX0,   // invalidates [line, line+64) and exits region
+        kArm64Nop,   // must NOT be included in the same translated region
+    };
+    GuestAddr start_pc = ToGuestAddr(flush_seq);
+    MachineCode mc;
+    LiteTranslateParams params;
+    params.allow_dispatch = false;
+    auto [ok, stop_pc] = TryLiteTranslateRegion(start_pc, &mc, params);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(stop_pc, start_pc + 8);  // stopped right after kIcIvauX0
+
+    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&mc);
+    ASSERT_NE(host_code, kNullHostCodeAddr);
+
+    ThreadState state{};
+    state.cpu.x[0] = pc_a + 4;  // unaligned address inside target_a's 64-byte line
+    state.cpu.insn_addr = start_pc;
+    berberis_RunGeneratedCode(&state, AsHostCode(host_code));
+
+    EXPECT_EQ(state.cpu.insn_addr, start_pc + 8);
+    EXPECT_EQ(cache->GetHostCodePtr(pc_a)->load(), kEntryNotTranslated);
+    EXPECT_NE(cache->GetHostCodePtr(pc_b)->load(), kEntryNotTranslated);
+  }
+
+  // 2) IC IALLU invalidates all cached entries and exits region at pc + 4.
+  {
+    install_dummy(pc_a, sizeof(target_a));
+    install_dummy(pc_b, sizeof(target_b));
+
+    alignas(16) uint32_t iallu_seq[] = {kIcIallu, kArm64Nop};
+    GuestAddr start_pc = ToGuestAddr(iallu_seq);
+    MachineCode mc;
+    LiteTranslateParams params;
+    params.allow_dispatch = false;
+    auto [ok, stop_pc] = TryLiteTranslateRegion(start_pc, &mc, params);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(stop_pc, start_pc + 4);
+
+    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&mc);
+    ASSERT_NE(host_code, kNullHostCodeAddr);
+
+    ThreadState state{};
+    state.cpu.insn_addr = start_pc;
+    berberis_RunGeneratedCode(&state, AsHostCode(host_code));
+
+    EXPECT_EQ(state.cpu.insn_addr, start_pc + 4);
+    EXPECT_EQ(cache->GetHostCodePtr(pc_a)->load(), kEntryNotTranslated);
+    EXPECT_EQ(cache->GetHostCodePtr(pc_b)->load(), kEntryNotTranslated);
+  }
+
+  // 3) ISB terminates region cleanly at pc + 4 and preserves live NZCV flags across the barrier.
+  {
+    alignas(16) uint32_t isb_seq[] = {
+        EncAddSubImm(true, true, true, 1, 0, 1),  // subs x1, x0, #1 (sets Z=1 when x0==1)
+        kDsbIsh,
+        kIsb,
+        EncAddSubImm(true, true, true, 2, 0, 2),  // subs x2, x0, #2 (must NOT kill earlier flags!)
+    };
+    GuestAddr start_pc = ToGuestAddr(isb_seq);
+    MachineCode mc;
+    LiteTranslateParams params;
+    params.allow_dispatch = false;
+    auto [ok, stop_pc] = TryLiteTranslateRegion(start_pc, &mc, params);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(stop_pc, start_pc + 12);  // terminated right after kIsb
+
+    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&mc);
+    ASSERT_NE(host_code, kNullHostCodeAddr);
+
+    ThreadState state{};
+    state.cpu.x[0] = 1;
+    state.cpu.insn_addr = start_pc;
+    berberis_RunGeneratedCode(&state, AsHostCode(host_code));
+
+    EXPECT_EQ(state.cpu.insn_addr, start_pc + 12);
+    EXPECT_EQ(state.cpu.x[1], 0u);
+    EXPECT_NE(state.cpu.flags & kFlagZMask, 0u);  // Z flag preserved across ISB
+  }
+
+  cache->InvalidateGuestRange(pc_a, pc_a + sizeof(target_a));
+  cache->InvalidateGuestRange(pc_b, pc_b + sizeof(target_b));
 }
 
 #endif  // defined(__riscv) && (__riscv_xlen == 64)
