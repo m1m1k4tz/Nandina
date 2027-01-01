@@ -52,6 +52,47 @@ enum class RelocationType {
   RelocRecoveryPoint,
 };
 
+enum class DiskRelocKind : uint8_t {
+  kHostSymbol = 0,
+  kGuestAddr = 1,
+  kGuestPageAddr = 2,
+  kTranslationCacheSlot = 3,
+};
+
+enum class DiskRelocSymbol : uint32_t {
+  kNone = 0,
+  kEntryExitGeneratedCode = 1,
+  kTranslationCacheMainTablePtr = 2,
+  kInterpretSingleInsn = 3,
+  kInvalidateGuestCacheLine = 4,
+  kInvalidateAllGuestCode = 5,
+  kCryptoAese = 6,
+  kCryptoAesd = 7,
+  kCryptoAesmc = 8,
+  kCryptoAesimc = 9,
+  kCryptoPmull8 = 10,
+  kCryptoPmull64 = 11,
+  kCryptoSha256H = 12,
+  kCryptoSha256H2 = 13,
+  kCryptoSha256Su0 = 14,
+  kCryptoSha256Su1 = 15,
+  kCryptoSha1C = 16,
+  kCryptoSha1P = 17,
+  kCryptoSha1M = 18,
+  kCryptoSha1Su0 = 19,
+  kCryptoSha1H = 20,
+  kCryptoSha1Su1 = 21,
+};
+
+struct DiskRelocation {
+  uint32_t slot_offset;
+  DiskRelocKind kind;
+  uint8_t reserved0;
+  uint16_t reserved1;
+  uint32_t symbol_or_aux;
+  int64_t addend;
+};
+
 using RecoveryMap = ForeverMap<uintptr_t, uintptr_t>;
 
 // Generated machine code for host architecture. Used by trampolines
@@ -59,7 +100,16 @@ using RecoveryMap = ForeverMap<uintptr_t, uintptr_t>;
 // NOTE: this class is not intended for concurrent usage by multiple threads.
 class MachineCode {
  public:
-  MachineCode() : code_(&arena_), relocations_(&arena_) {
+  struct Relocation {
+    uint32_t dst;
+    RelocationType type;
+    uint32_t pc;
+    intptr_t data;
+  };
+  using RelocationList = ArenaVector<Relocation>;
+  using DiskRelocationList = ArenaVector<DiskRelocation>;
+
+  MachineCode() : code_(&arena_), relocations_(&arena_), disk_relocations_(&arena_) {
     // The amount is chosen according to the performance of spec2000 benchmarks.
     code_.reserve(1024);
   }
@@ -70,6 +120,15 @@ class MachineCode {
   [[nodiscard]] uint32_t install_size() const { return code_.size(); }
 
   [[nodiscard]] uint32_t code_offset() const { return code_.size(); }
+
+  [[nodiscard]] const uint8_t* code_data() const { return code_.data(); }
+
+  [[nodiscard]] const RelocationList& relocations() const { return relocations_; }
+
+  [[nodiscard]] const DiskRelocationList& disk_relocations() const { return disk_relocations_; }
+
+  [[nodiscard]] bool disk_cacheable() const { return disk_cacheable_; }
+  void set_disk_cacheable(bool cacheable) { disk_cacheable_ = cacheable; }
 
   template <typename T>
   [[nodiscard]] T* AddrAs(uint32_t offset) {
@@ -99,6 +158,13 @@ class MachineCode {
     relocations_.push_back(Relocation{dst, type, pc, data});
   }
 
+  void AddDiskRelocation(uint32_t slot_offset,
+                         DiskRelocKind kind,
+                         uint32_t symbol_or_aux,
+                         int64_t addend) {
+    disk_relocations_.push_back(DiskRelocation{slot_offset, kind, 0, 0, symbol_or_aux, addend});
+  }
+
   // Install to executable memory.
   template <typename ExecRegionType>
   void Install(ExecRegionType* exec, const uint8_t* code, RecoveryMap* recovery_map) {
@@ -119,14 +185,6 @@ class MachineCode {
   void DumpCode(InstructionSize insn_size) const;
 
  private:
-  struct Relocation {
-    uint32_t dst;
-    RelocationType type;
-    uint32_t pc;
-    intptr_t data;
-  };
-  using RelocationList = ArenaVector<Relocation>;
-
   [[nodiscard]] uint8_t* AddrOf(uint32_t offset);
   [[nodiscard]] const uint8_t* AddrOf(uint32_t offset) const;
   uint32_t Grow(uint32_t count);
@@ -137,6 +195,8 @@ class MachineCode {
   Arena arena_;
   ArenaVector<uint8_t> code_;
   RelocationList relocations_;
+  DiskRelocationList disk_relocations_;
+  bool disk_cacheable_ = false;
 
   DISALLOW_COPY_AND_ASSIGN(MachineCode);
 };

@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 // region digitalis
@@ -377,6 +378,213 @@ const char* TryRedirectGuestLinker64(const char* path) {
 #endif  // NATIVE_BRIDGE_GUEST_ARCH_ARM64
 // endregion
 
+// region nandina
+namespace {
+
+bool StartsWith(const char* str, const char* prefix) {
+  return std::strncmp(str, prefix, std::strlen(prefix)) == 0;
+}
+
+std::string NormalizeSysroot(const char* raw_sysroot) {
+  std::string root(raw_sysroot);
+  while (root.size() > 1 && root.back() == '/') {
+    root.pop_back();
+  }
+  return root;
+}
+
+bool PathExists(const std::string& p) {
+  struct stat st {};
+  return stat(p.c_str(), &st) == 0;
+}
+
+bool IsAarch64ElfFile(const std::string& p) {
+  int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  uint8_t ehdr[20] = {};
+  ssize_t n = read(fd, ehdr, sizeof(ehdr));
+  close(fd);
+  if (n < 20) {
+    return false;
+  }
+  // ELF64 little-endian with e_machine == EM_AARCH64 (183 == 0x00b7).
+  return ehdr[0] == 0x7f && ehdr[1] == 'E' && ehdr[2] == 'L' && ehdr[3] == 'F' &&
+         ehdr[4] == 2 && ehdr[5] == 1 && ehdr[18] == 0xb7 && ehdr[19] == 0x00;
+}
+
+}  // namespace
+
+bool TryRedirectNandinaSysrootPath(const char* path, std::string* redirected) {
+  if (path == nullptr || path[0] != '/' || redirected == nullptr) {
+    return false;
+  }
+  const char* raw_sysroot = std::getenv("NANDINA_SYSROOT");
+  if (raw_sysroot == nullptr || raw_sysroot[0] == '\0') {
+    return false;
+  }
+  const std::string root = NormalizeSysroot(raw_sysroot);
+  if (root == "/") {
+    return false;
+  }
+  // Avoid double-prefixing paths already inside NANDINA_SYSROOT.
+  if (std::strncmp(path, root.c_str(), root.size()) == 0 &&
+      (path[root.size()] == '/' || path[root.size()] == '\0')) {
+    return false;
+  }
+
+  // Always isolate glibc dynamic linker cache and preload config from the host.
+  if (std::strcmp(path, "/etc/ld.so.cache") == 0 ||
+      std::strcmp(path, "/etc/ld.so.preload") == 0) {
+    *redirected = root + path;
+    return true;
+  }
+
+  // Directory existence probes without trailing slash (glibc ld.so calls
+  // newfstatat/statx on each search directory before calling openat inside it).
+  if (std::strcmp(path, "/lib/aarch64-linux-gnu") == 0 ||
+      std::strcmp(path, "/usr/lib/aarch64-linux-gnu") == 0 ||
+      std::strcmp(path, "/lib") == 0 || std::strcmp(path, "/lib64") == 0 ||
+      std::strcmp(path, "/usr/lib") == 0 || std::strcmp(path, "/usr/lib64") == 0) {
+    const std::string direct = root + path;
+    if (PathExists(direct)) {
+      *redirected = direct;
+      return true;
+    }
+    const std::string in_lib = root + "/lib";
+    if (PathExists(in_lib)) {
+      *redirected = in_lib;
+      return true;
+    }
+    const std::string in_usr_lib = root + "/usr/lib";
+    if (PathExists(in_usr_lib)) {
+      *redirected = in_usr_lib;
+      return true;
+    }
+    *redirected = direct;
+    return true;
+  }
+
+  // Dynamic interpreter paths.
+  if (std::strcmp(path, "/lib/ld-linux-aarch64.so.1") == 0 ||
+      std::strcmp(path, "/lib64/ld-linux-aarch64.so.1") == 0) {
+    const std::string direct = root + path;
+    if (PathExists(direct)) {
+      *redirected = direct;
+      return true;
+    }
+    const std::string in_lib = root + "/lib/ld-linux-aarch64.so.1";
+    if (PathExists(in_lib)) {
+      *redirected = in_lib;
+      return true;
+    }
+    const std::string in_lib64 = root + "/lib64/ld-linux-aarch64.so.1";
+    if (PathExists(in_lib64)) {
+      *redirected = in_lib64;
+      return true;
+    }
+    *redirected = direct;
+    return true;
+  }
+
+  // Multiarch ARM64 library directories (/lib/aarch64-linux-gnu/* and
+  // /usr/lib/aarch64-linux-gnu/*). Support both full Debian/Ubuntu rootfs
+  // layouts ($SYSROOT/lib/aarch64-linux-gnu/...) and cross-toolchain sysroots
+  // ($SYSROOT/lib/... such as /usr/aarch64-linux-gnu/lib/libc.so.6).
+  static constexpr char kLibAarch64Prefix[] = "/lib/aarch64-linux-gnu/";
+  static constexpr char kUsrLibAarch64Prefix[] = "/usr/lib/aarch64-linux-gnu/";
+  const char* multiarch_rest = nullptr;
+  if (StartsWith(path, kLibAarch64Prefix)) {
+    multiarch_rest = path + sizeof(kLibAarch64Prefix) - 1;
+  } else if (StartsWith(path, kUsrLibAarch64Prefix)) {
+    multiarch_rest = path + sizeof(kUsrLibAarch64Prefix) - 1;
+  }
+  if (multiarch_rest != nullptr) {
+    const std::string candidates[] = {
+        root + path,
+        root + "/lib/" + multiarch_rest,
+        root + "/usr/lib/" + multiarch_rest,
+        root + "/lib64/" + multiarch_rest,
+        root + "/lib/aarch64-linux-gnu/" + multiarch_rest,
+        root + "/usr/lib/aarch64-linux-gnu/" + multiarch_rest,
+    };
+    for (const auto& candidate : candidates) {
+      if (PathExists(candidate)) {
+        *redirected = candidate;
+        return true;
+      }
+    }
+    // On arm64 Linux containers (e.g. Apple Silicon Docker with ubuntu:24.04),
+    // libc6-dev-arm64-cross populates /usr/aarch64-linux-gnu/lib with libc.so.6
+    // while libstdc++.so.6 lives in the native /usr/lib/aarch64-linux-gnu/.
+    // Only allow fallback to host multiarch paths when verified as EM_AARCH64.
+    const std::string host_multiarch[] = {
+        std::string(kUsrLibAarch64Prefix) + multiarch_rest,
+        std::string(kLibAarch64Prefix) + multiarch_rest,
+    };
+    for (const auto& candidate : host_multiarch) {
+      if (IsAarch64ElfFile(candidate)) {
+        *redirected = candidate;
+        return true;
+      }
+    }
+    *redirected = root + path;
+    return true;
+  }
+
+  // Standard /lib/*, /lib64/*, /usr/lib/*, /usr/lib64/* library probes.
+  if (StartsWith(path, "/lib/") || StartsWith(path, "/lib64/") ||
+      StartsWith(path, "/usr/lib/") || StartsWith(path, "/usr/lib64/")) {
+    const std::string direct = root + path;
+    if (PathExists(direct)) {
+      *redirected = direct;
+      return true;
+    }
+    const char* rest = nullptr;
+    if (StartsWith(path, "/lib/")) {
+      rest = path + 5;
+    } else if (StartsWith(path, "/lib64/")) {
+      rest = path + 7;
+    } else if (StartsWith(path, "/usr/lib/")) {
+      rest = path + 9;
+    } else if (StartsWith(path, "/usr/lib64/")) {
+      rest = path + 11;
+    }
+    if (rest != nullptr) {
+      const std::string candidates[] = {
+          root + "/lib/" + rest,
+          root + "/usr/lib/" + rest,
+          root + "/lib/aarch64-linux-gnu/" + rest,
+          root + "/usr/lib/aarch64-linux-gnu/" + rest,
+      };
+      for (const auto& candidate : candidates) {
+        if (PathExists(candidate)) {
+          *redirected = candidate;
+          return true;
+        }
+      }
+      const std::string host_multiarch[] = {
+          std::string(kUsrLibAarch64Prefix) + rest,
+          std::string(kLibAarch64Prefix) + rest,
+      };
+      for (const auto& candidate : host_multiarch) {
+        if (IsAarch64ElfFile(candidate)) {
+          *redirected = candidate;
+          return true;
+        }
+      }
+    }
+    // Always keep library/loader probes inside the sysroot so the guest dynamic
+    // linker never accidentally opens a wrong-architecture host shared library.
+    *redirected = direct;
+    return true;
+  }
+
+  return false;
+}
+// endregion
+
 int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
   int host_flags = ToHostOpenFlags(guest_flags);
 
@@ -385,6 +593,7 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
   }
 
   const char* real_path = nullptr;
+  std::string sysroot_redirected;
   if ((host_flags & AT_SYMLINK_NOFOLLOW) == 0) {
     real_path = TryReadLinkToMainExecutableRealPath(path);
   }
@@ -411,6 +620,13 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
     return OpenatProcCpuinfoForGuest(dirfd, host_flags, mode);
   }
 #endif
+  // endregion
+
+  // region nandina
+  if (real_path == nullptr && TryRedirectNandinaSysrootPath(path, &sysroot_redirected)) {
+    TRACE("openat: NANDINA_SYSROOT redirecting \"%s\" -> \"%s\"", path, sysroot_redirected.c_str());
+    real_path = sysroot_redirected.c_str();
+  }
   // endregion
 
   return openat(dirfd, real_path != nullptr ? real_path : path, host_flags, mode);

@@ -88,4 +88,18 @@ cc_library_static {
         "runtime_library.cc",
         "translator.cc",
     ],
+    // region nandina
+    arch: {
+        riscv64: {
+            srcs: [
+                "disk_translation_cache.cc",
+            ],
+            header_libs: [
+                "libberberis_assembler_headers",
+                "libberberis_intrinsics_arm64_headers",
+                "libberberis_lite_translator_headers",
+            ],
+        },
+    },
+    // endregion
 }

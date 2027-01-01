@@ -20,14 +20,20 @@
 
 #include <cerrno>
 #include <cstring>  // memcpy
+#include <string>
 
 #include "berberis/kernel_api/main_executable_real_path_emulation.h"
+#include "berberis/kernel_api/open_emulation.h"
 
 namespace berberis {
 
 ssize_t ReadLinkAtForGuest(int dirfd, const char* path, char* buf, size_t buf_size) {
   const char* real_path = TryReadLinkToMainExecutableRealPath(path);
   if (!real_path) {
+    std::string redirected;
+    if (TryRedirectNandinaSysrootPath(path, &redirected)) {
+      return readlinkat(dirfd, redirected.c_str(), buf, buf_size);
+    }
     return readlinkat(dirfd, path, buf, buf_size);
   }
   // readlink have quite unusual semantic WRT handling of buffer length.  readlink should not add

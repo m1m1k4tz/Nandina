@@ -58,25 +58,32 @@ GuestAddr InitKernelArgs(GuestAddr guest_sp,
   // init_progname; the riscv64 path also doesn't set it, but providing the
   // executable path here matches what the kernel would set on a real exec().
   const char* execfn = (argc > 0 && argv[0] != nullptr) ? argv[0] : "<guest>";
-  const uint64_t auxv[] = {
-      AT_HWCAP,      kArm64ValueHwcap,
-      AT_RANDOM,     ToGuestAddr(random_bytes),
-      AT_SECURE,     false,
-      AT_BASE,       linker_base_addr,
-      AT_PHDR,       phdr,
-      AT_PHENT,      sizeof(Elf64_Phdr),
-      AT_PHNUM,      phdr_count,
-      AT_ENTRY,      main_executable_entry_point,
-      AT_PAGESZ,     static_cast<uint64_t>(sysconf(_SC_PAGESIZE)),
-      AT_CLKTCK,     static_cast<uint64_t>(sysconf(_SC_CLK_TCK)),
-      AT_SYSINFO_EHDR, ehdr_vdso,
-      AT_UID,        getuid(),
-      AT_EUID,       geteuid(),
-      AT_GID,        getgid(),
-      AT_EGID,       getegid(),
-      AT_EXECFN,     reinterpret_cast<uint64_t>(execfn),
-      AT_NULL,
+  uint64_t auxv[36];
+  size_t auxv_idx = 0;
+  auto push_auxv = [&](uint64_t key, uint64_t val) {
+    auxv[auxv_idx++] = key;
+    auxv[auxv_idx++] = val;
   };
+  push_auxv(AT_HWCAP, kArm64ValueHwcap);
+  push_auxv(AT_RANDOM, ToGuestAddr(random_bytes));
+  push_auxv(AT_SECURE, 0);
+  push_auxv(AT_BASE, linker_base_addr);
+  push_auxv(AT_PHDR, phdr);
+  push_auxv(AT_PHENT, sizeof(Elf64_Phdr));
+  push_auxv(AT_PHNUM, phdr_count);
+  push_auxv(AT_ENTRY, main_executable_entry_point);
+  push_auxv(AT_PAGESZ, static_cast<uint64_t>(sysconf(_SC_PAGESIZE)));
+  push_auxv(AT_CLKTCK, static_cast<uint64_t>(sysconf(_SC_CLK_TCK)));
+  if (ehdr_vdso != kNullGuestAddr) {
+    push_auxv(AT_SYSINFO_EHDR, ehdr_vdso);
+  }
+  push_auxv(AT_UID, getuid());
+  push_auxv(AT_EUID, geteuid());
+  push_auxv(AT_GID, getgid());
+  push_auxv(AT_EGID, getegid());
+  push_auxv(AT_EXECFN, reinterpret_cast<uint64_t>(execfn));
+  push_auxv(AT_NULL, 0);
+  const size_t auxv_bytes = auxv_idx * sizeof(uint64_t);
 
   size_t envp_count = 0;  // number of environment variables + nullptr
   while (envp[envp_count++] != nullptr) {
@@ -85,7 +92,7 @@ GuestAddr InitKernelArgs(GuestAddr guest_sp,
   guest_sp -= sizeof(uint64_t) +               // argc
               sizeof(uint64_t) * (argc + 1) +  // argv + nullptr
               sizeof(uint64_t) * envp_count +  // envp + nullptr
-              sizeof(auxv);                    // auxv
+              auxv_bytes;                      // auxv
   guest_sp = AlignDown(guest_sp, arm64::CallingConventions::kStackAlignmentBeforeCall);
 
   uint64_t* curr = ToHostAddr<uint64_t>(guest_sp);
@@ -103,7 +110,7 @@ GuestAddr InitKernelArgs(GuestAddr guest_sp,
   curr = reinterpret_cast<uint64_t*>(DemangleGuestEnvp(reinterpret_cast<char**>(curr), envp));
 
   // auxv
-  memcpy(curr, auxv, sizeof(auxv));
+  memcpy(curr, auxv, auxv_bytes);
 
   return guest_sp;
 }

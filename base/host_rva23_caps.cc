@@ -52,6 +52,18 @@ namespace {
 #define RISCV_HWPROBE_EXT_ZVBB (1ULL << 17)
 #endif
 
+#ifndef RISCV_HWPROBE_EXT_ZVBC
+#define RISCV_HWPROBE_EXT_ZVBC (1ULL << 18)
+#endif
+
+#ifndef RISCV_HWPROBE_EXT_ZVKNED
+#define RISCV_HWPROBE_EXT_ZVKNED (1ULL << 21)
+#endif
+
+#ifndef RISCV_HWPROBE_EXT_ZVKNHB
+#define RISCV_HWPROBE_EXT_ZVKNHB (1ULL << 23)
+#endif
+
 #ifndef RISCV_HWPROBE_EXT_ZFA
 #define RISCV_HWPROBE_EXT_ZFA (1ULL << 32)
 #endif
@@ -81,8 +93,6 @@ bool HasHostRvv128() {
   return vlenb >= 16;
 }
 
-#endif  // defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__)
-
 void ApplyEnvOverride(const char* env_name, const char* prop_name, bool* flag) {
   ConfigStr val(env_name, prop_name);
   if (!val.get()) {
@@ -95,6 +105,15 @@ void ApplyEnvOverride(const char* env_name, const char* prop_name, bool* flag) {
   }
 }
 
+#endif  // defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__)
+
+Rva23Caps& MutableHostRva23Caps() {
+  static Rva23Caps caps = ProbeHostRva23Caps();
+  return caps;
+}
+
+}  // namespace
+
 Rva23Caps ProbeHostRva23Caps() {
   Rva23Caps caps;
 
@@ -106,39 +125,49 @@ Rva23Caps ProbeHostRva23Caps() {
 #if defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__)
   const bool has_rvv128 = HasHostRvv128();
 
+  HwprobePair pair{RISCV_HWPROBE_KEY_IMA_EXT_0, 0};
+  long rc = syscall(__NR_riscv_hwprobe, &pair, 1, 0, nullptr, 0);
+  if (rc == 0 && pair.key == RISCV_HWPROBE_KEY_IMA_EXT_0) {
+    caps.zicond = (pair.value & RISCV_HWPROBE_EXT_ZICOND) != 0;
+    caps.zfa = (pair.value & RISCV_HWPROBE_EXT_ZFA) != 0;
+    caps.zvbb = ((pair.value & RISCV_HWPROBE_EXT_ZVBB) != 0) && has_rvv128;
+    caps.zalasr = (pair.value & RISCV_HWPROBE_EXT_ZALASR) != 0;
+    caps.zvkned = ((pair.value & RISCV_HWPROBE_EXT_ZVKNED) != 0) && has_rvv128;
+    caps.zvknhb = ((pair.value & RISCV_HWPROBE_EXT_ZVKNHB) != 0) && has_rvv128;
+    caps.zvbc = ((pair.value & RISCV_HWPROBE_EXT_ZVBC) != 0) && has_rvv128;
+  }
+
   if (rva23_override.get() && std::strcmp(rva23_override.get(), "1") == 0) {
     caps.zicond = true;
     caps.zfa = true;
     caps.zvbb = has_rvv128;
     caps.zalasr = true;
-  } else {
-    HwprobePair pair{RISCV_HWPROBE_KEY_IMA_EXT_0, 0};
-    long rc = syscall(__NR_riscv_hwprobe, &pair, 1, 0, nullptr, 0);
-    if (rc == 0 && pair.key == RISCV_HWPROBE_KEY_IMA_EXT_0) {
-      caps.zicond = (pair.value & RISCV_HWPROBE_EXT_ZICOND) != 0;
-      caps.zfa = (pair.value & RISCV_HWPROBE_EXT_ZFA) != 0;
-      caps.zvbb = ((pair.value & RISCV_HWPROBE_EXT_ZVBB) != 0) && has_rvv128;
-      caps.zalasr = (pair.value & RISCV_HWPROBE_EXT_ZALASR) != 0;
-    }
   }
 
   ApplyEnvOverride("NANDINA_ZICOND", "ro.nandina.zicond", &caps.zicond);
   ApplyEnvOverride("NANDINA_ZFA", "ro.nandina.zfa", &caps.zfa);
   ApplyEnvOverride("NANDINA_ZVBB", "ro.nandina.zvbb", &caps.zvbb);
+  ApplyEnvOverride("NANDINA_ZALASR", "ro.nandina.zalasr", &caps.zalasr);
+  ApplyEnvOverride("NANDINA_ZVKNED", "ro.nandina.zvkned", &caps.zvkned);
+  ApplyEnvOverride("NANDINA_ZVKNHB", "ro.nandina.zvknhb", &caps.zvknhb);
+  ApplyEnvOverride("NANDINA_ZVBC", "ro.nandina.zvbc", &caps.zvbc);
   if (!has_rvv128) {
     caps.zvbb = false;
+    caps.zvkned = false;
+    caps.zvknhb = false;
+    caps.zvbc = false;
   }
-  ApplyEnvOverride("NANDINA_ZALASR", "ro.nandina.zalasr", &caps.zalasr);
 #endif  // defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__)
 
   return caps;
 }
 
-}  // namespace
-
 const Rva23Caps& HostRva23Caps() {
-  static const Rva23Caps caps = ProbeHostRva23Caps();
-  return caps;
+  return MutableHostRva23Caps();
+}
+
+void RefreshHostRva23CapsForTesting() {
+  MutableHostRva23Caps() = ProbeHostRva23Caps();
 }
 
 }  // namespace berberis

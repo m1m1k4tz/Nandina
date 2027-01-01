@@ -28,6 +28,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <string>
 
 #include "berberis/base/macros.h"
 #include "berberis/base/scoped_errno.h"
@@ -36,6 +37,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/instrument/syscall.h"
 #include "berberis/kernel_api/main_executable_real_path_emulation.h"
+#include "berberis/kernel_api/open_emulation.h"
 #include "berberis/kernel_api/runtime_bridge.h"
 #include "berberis/kernel_api/syscall_emulation_common.h"
 
@@ -62,8 +64,12 @@ constexpr long kGuestNrSeccomp = 277;        // asm-generic __NR_seccomp
 
 int FstatatForGuest(int dirfd, const char* path, struct stat* buf, int flags) {
   const char* real_path = nullptr;
+  std::string sysroot_redirected;
   if ((flags & AT_SYMLINK_NOFOLLOW) == 0) {
     real_path = TryReadLinkToMainExecutableRealPath(path);
+  }
+  if (real_path == nullptr && TryRedirectNandinaSysrootPath(path, &sysroot_redirected)) {
+    real_path = sysroot_redirected.c_str();
   }
   return syscall(__NR_newfstatat, dirfd, real_path ? real_path : path, buf, flags);
 }
@@ -198,8 +204,22 @@ long RunGuestSyscallImpl(long guest_nr,
       return RunGuestSyscall___NR_execveat(arg_1, arg_2, arg_3, arg_4, arg_5);
     case 93:  // __NR_exit
       return RunGuestSyscall___NR_exit(arg_1);
-    case 48:  // __NR_faccessat
+    case 48: {  // __NR_faccessat
+      std::string redirected;
+      const char* path = bit_cast<const char*>(arg_2);
+      if (TryRedirectNandinaSysrootPath(path, &redirected)) {
+        return syscall(__NR_faccessat, arg_1, redirected.c_str(), arg_3);
+      }
       return RunGuestSyscall___NR_faccessat(arg_1, arg_2, arg_3);
+    }
+    case 439: {  // __NR_faccessat2
+      std::string redirected;
+      const char* path = bit_cast<const char*>(arg_2);
+      if (TryRedirectNandinaSysrootPath(path, &redirected)) {
+        return syscall(guest_nr, arg_1, redirected.c_str(), arg_3, arg_4);
+      }
+      return syscall(guest_nr, arg_1, arg_2, arg_3, arg_4);
+    }
     case 25:  // __NR_fcntl
       return RunGuestSyscall___NR_fcntl(arg_1, arg_2, arg_3);
     case 80:  // __NR_fstat
@@ -226,14 +246,25 @@ long RunGuestSyscallImpl(long guest_nr,
       return RunGuestSyscall___NR_ptrace(arg_1, arg_2, arg_3, arg_4);
     case 78:  // __NR_readlinkat
       return RunGuestSyscall___NR_readlinkat(arg_1, arg_2, arg_3, arg_4);
+    case 293:  // __NR_rseq
+      // Prevent guest glibc from colliding with the host runtime's rseq ABI.
+      errno = ENOSYS;
+      return -1;
     case 134:  // __NR_rt_sigaction
       return RunGuestSyscall___NR_rt_sigaction(arg_1, arg_2, arg_3, arg_4);
     case 139:  // __NR_rt_sigreturn
       return RunGuestSyscall___NR_rt_sigreturn(arg_1);
     case 132:  // __NR_sigaltstack
       return RunGuestSyscall___NR_sigaltstack(arg_1, arg_2);
-    case 291:  // __NR_statx
+    case 291: {  // __NR_statx
+      std::string redirected;
+      const char* path = bit_cast<const char*>(arg_2);
+      if (TryRedirectNandinaSysrootPath(path, &redirected)) {
+        return RunGuestSyscall___NR_statx(
+            arg_1, bit_cast<long>(redirected.c_str()), arg_3, arg_4, arg_5);
+      }
       return RunGuestSyscall___NR_statx(arg_1, arg_2, arg_3, arg_4, arg_5);
+    }
     case 107:  // __NR_timer_create
       return RunGuestSyscall___NR_timer_create(arg_1, arg_2, arg_3);
     default:

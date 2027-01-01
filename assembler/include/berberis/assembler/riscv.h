@@ -1432,6 +1432,75 @@ class Assembler : public AssemblerBase {
     EmitVecOp(0b011100, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b001, vd.GetPhysicalIndex());
   }
 
+  // RVA23 Vector Cryptography: Zvkned (AES single-round & key schedule, OP-P 0x77, funct3=010, vm=1).
+  constexpr void VaesdmVV(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x28, vs2.GetPhysicalIndex(), 0x00, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaesdmVS(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x29, vs2.GetPhysicalIndex(), 0x00, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaesdfVV(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x28, vs2.GetPhysicalIndex(), 0x01, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaesdfVS(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x29, vs2.GetPhysicalIndex(), 0x01, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaesemVV(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x28, vs2.GetPhysicalIndex(), 0x02, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaesemVS(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x29, vs2.GetPhysicalIndex(), 0x02, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaesefVV(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x28, vs2.GetPhysicalIndex(), 0x03, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaesefVS(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x29, vs2.GetPhysicalIndex(), 0x03, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void VaeszVS(VRegister vd, VRegister vs2) {
+    EmitVecCryptoOp(0x29, vs2.GetPhysicalIndex(), 0x07, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void Vaeskf1VI(VRegister vd, VRegister vs2, uint8_t rnd) {
+    CHECK_LT(rnd, 32);
+    EmitVecCryptoOp(0x22, vs2.GetPhysicalIndex(), rnd & 0x1f, 0b010, vd.GetPhysicalIndex());
+  }
+  constexpr void Vaeskf2VI(VRegister vd, VRegister vs2, uint8_t rnd) {
+    CHECK_LT(rnd, 32);
+    EmitVecCryptoOp(0x2a, vs2.GetPhysicalIndex(), rnd & 0x1f, 0b010, vd.GetPhysicalIndex());
+  }
+
+  // RVA23 Vector Cryptography: Zvknhb (SHA-256/SHA-512 message schedule & compression, OP-P 0x77).
+  constexpr void Vsha2msVV(VRegister vd, VRegister vs2, VRegister vs1) {
+    EmitVecCryptoOp(0x2d, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010,
+                    vd.GetPhysicalIndex());
+  }
+  constexpr void Vsha2chVV(VRegister vd, VRegister vs2, VRegister vs1) {
+    EmitVecCryptoOp(0x2e, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010,
+                    vd.GetPhysicalIndex());
+  }
+  constexpr void Vsha2clVV(VRegister vd, VRegister vs2, VRegister vs1) {
+    EmitVecCryptoOp(0x2f, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010,
+                    vd.GetPhysicalIndex());
+  }
+
+  // RVA23 Vector Cryptography: Zvbc (Vector Carry-less Multiply, OP-V 0x57).
+  constexpr void VclmulVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0x0c, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VclmulVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0x0c, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b110,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VclmulhVV(VRegister vd, VRegister vs2, VRegister vs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0x0d, vm, vs2.GetPhysicalIndex(), vs1.GetPhysicalIndex(), 0b010,
+              vd.GetPhysicalIndex());
+  }
+  constexpr void VclmulhVX(VRegister vd, VRegister vs2, Register rs1, VMask vm = VMask::kUnmasked) {
+    EmitVecOp(0x0d, vm, vs2.GetPhysicalIndex(), rs1.GetPhysicalIndex(), 0b110,
+              vd.GetPhysicalIndex());
+  }
+
  protected:
   // Information about operands.
   template <typename OperandType, typename = void>
@@ -1708,6 +1777,18 @@ class Assembler : public AssemblerBase {
            (static_cast<uint32_t>(funct3 & 0x7) << 12) |
            (static_cast<uint32_t>(vs1_or_imm & 0x1f) << 15) |
            (static_cast<uint32_t>(vs2 & 0x1f) << 20) | (static_cast<uint32_t>(vm) << 25) |
+           (static_cast<uint32_t>(funct6 & 0x3f) << 26));
+  }
+
+  constexpr void EmitVecCryptoOp(uint8_t funct6,
+                                 uint8_t vs2,
+                                 uint8_t vs1_or_subop,
+                                 uint8_t funct3,
+                                 uint8_t vd) {
+    Emit32(0x77U | (static_cast<uint32_t>(vd & 0x1f) << 7) |
+           (static_cast<uint32_t>(funct3 & 0x7) << 12) |
+           (static_cast<uint32_t>(vs1_or_subop & 0x1f) << 15) |
+           (static_cast<uint32_t>(vs2 & 0x1f) << 20) | (1U << 25) |
            (static_cast<uint32_t>(funct6 & 0x3f) << 26));
   }
 

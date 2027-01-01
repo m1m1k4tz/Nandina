@@ -17,6 +17,7 @@
 #include "lite_translator/arm64_to_riscv64/lite_translator.h"
 
 #include <cstdint>
+#include <cstring>
 
 #include "berberis/base/checks.h"
 #include "berberis/base/host_rva23_caps.h"
@@ -284,7 +285,7 @@ void LiteTranslator::SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args,
 void LiteTranslator::SimdLoadLiteral(const Decoder::SimdLoadLiteralArgs& args) {
   GuestAddr target = pc_ + static_cast<uint64_t>(args.offset);
   ScopedTemp addr(&reg_cache_);
-  as_.Li(addr, target);
+  EmitLoadGuestAddr(addr, target);
   Decoder::SimdLoadStoreImmArgs imm_args{
       .rt = args.rt, .rn = 0, .offset = 0, .size = args.size, .is_store = false};
   SimdLoadStoreImm(imm_args, addr);
@@ -1174,7 +1175,41 @@ void LiteTranslator::AdvSimdTableLookup(uint8_t rd,
 void LiteTranslator::SimdModifiedImm(const Decoder::SimdModifiedImmArgs&) {
   EmitInterpreterFallback(/*ends_region=*/false);
 }
-void LiteTranslator::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs&) {
+void LiteTranslator::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs& args) {
+  if (args.opcode == Decoder::AdvSimdThreeDiffOpcode::kPmull) {
+    if (args.size == 0b11) {
+      if (rvv128_enabled_ && HostRva23Caps().zvbc) {
+        // 64x64->128-bit polynomial multiply using Zvbc vclmul.vv + vclmulh.vv.
+        const int32_t lane_off = args.q ? 8 : 0;
+        as_.Vsetivli(as_.zero, 1, Asm::Vsew::kE64);
+        as_.Addi(Rv64RegisterCache::kScratchReg,
+                 Rv64RegisterCache::kStateReg,
+                 SimdRegOffset(args.rn) + lane_off);
+        as_.Vle64V(as_.v1, Rv64RegisterCache::kScratchReg);
+        as_.Addi(Rv64RegisterCache::kScratchReg,
+                 Rv64RegisterCache::kStateReg,
+                 SimdRegOffset(args.rm) + lane_off);
+        as_.Vle64V(as_.v2, Rv64RegisterCache::kScratchReg);
+        as_.VclmulVV(as_.v3, as_.v1, as_.v2);
+        as_.VclmulhVV(as_.v4, as_.v1, as_.v2);
+        as_.Addi(Rv64RegisterCache::kScratchReg,
+                 Rv64RegisterCache::kStateReg,
+                 SimdRegOffset(args.rd));
+        as_.Vse64V(as_.v3, Rv64RegisterCache::kScratchReg);
+        as_.Addi(Rv64RegisterCache::kScratchReg,
+                 Rv64RegisterCache::kStateReg,
+                 SimdRegOffset(args.rd) + 8);
+        as_.Vse64V(as_.v4, Rv64RegisterCache::kScratchReg);
+        return;
+      }
+      EmitCryptoThunkPmull(DiskRelocSymbol::kCryptoPmull64, args.rd, args.rn, args.rm, args.q);
+      return;
+    }
+    if (args.size == 0b00) {
+      EmitCryptoThunkPmull(DiskRelocSymbol::kCryptoPmull8, args.rd, args.rn, args.rm, args.q);
+      return;
+    }
+  }
   EmitInterpreterFallback(/*ends_region=*/false);
 }
 void LiteTranslator::AdvSimdPermute(uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, bool) {
@@ -1297,6 +1332,177 @@ void LiteTranslator::AdvSimdMultiStruct(uint8_t,
 }
 void LiteTranslator::AdvSimdSingleStruct(const Decoder::AdvSimdSingleStructArgs&) {
   EmitInterpreterFallback(/*ends_region=*/false);
+}
+
+void LiteTranslator::CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
+  // ARM64 AESE Vd, Vn computes ShiftRows(SubBytes(Vd ^ Vn)) (key XOR first),
+  // whereas RV64 Zvkned vaesef.vv vd, vs2 computes ShiftRows(SubBytes(vd)) ^ vs2
+  // (key XOR last). We explicitly XOR Vd ^ Vn first and pass an all-zero vector
+  // register v3 as the post-round key operand.
+  //
+  // We also peek 1 instruction ahead to fuse:
+  //   AESE Vd, Vk; AESMC  Vd, Vd (Vd != Vk) -> vxor.vv + vaesem.vv vd, v_zero
+  //   AESD Vd, Vk; AESIMC Vd, Vd (Vd != Vk) -> vxor.vv + vaesdm.vv vd, v_zero
+  if (opcode == 0b00 || opcode == 0b01) {
+    if (rvv128_enabled_ && HostRva23Caps().zvkned) {
+      bool fuse_mix = false;
+      if (rd != rn && pc_ + 4 < params_.end_pc) {
+        uint32_t next_insn = 0;
+        std::memcpy(&next_insn, ToHostAddr<const void>(pc_ + 4), sizeof(next_insn));
+        const uint32_t expected_prefix = (opcode == 0b00) ? 0x4e28'6800u : 0x4e28'7800u;
+        if ((next_insn & 0xffff'fc00u) == expected_prefix) {
+          uint8_t next_rd = static_cast<uint8_t>(next_insn & 0x1fu);
+          uint8_t next_rn = static_cast<uint8_t>((next_insn >> 5) & 0x1fu);
+          if (next_rd == rd && next_rn == rd) {
+            fuse_mix = true;
+          }
+        }
+      }
+
+      // Zvkned operates on 128-bit element groups: SEW=32, EGS=4 (vl=4).
+      as_.Vsetivli(as_.zero, 4, Asm::Vsew::kE32);
+      EmitLoadVReg(&as_, as_.v1, rd, 2);
+      EmitLoadVReg(&as_, as_.v2, rn, 2);
+      as_.VmvVI(as_.v3, 0);
+      as_.VxorVV(as_.v1, as_.v1, as_.v2);
+      if (opcode == 0b00) {
+        if (fuse_mix) {
+          as_.VaesemVV(as_.v1, as_.v3);
+        } else {
+          as_.VaesefVV(as_.v1, as_.v3);
+        }
+      } else {
+        if (fuse_mix) {
+          as_.VaesdmVV(as_.v1, as_.v3);
+        } else {
+          as_.VaesdfVV(as_.v1, as_.v3);
+        }
+      }
+      EmitStoreVReg(&as_, as_.v1, rd, 2, /*q=*/true);
+      if (fuse_mix) {
+        extra_consumed_bytes_ = 4;
+      }
+      return;
+    }
+
+    EmitCryptoThunk2(opcode == 0b00 ? DiskRelocSymbol::kCryptoAese : DiskRelocSymbol::kCryptoAesd,
+                     rd,
+                     rn);
+    return;
+  }
+
+  // Standalone AESMC (10) and AESIMC (11): compiled C++ intrinsic thunk.
+  EmitCryptoThunk2(opcode == 0b10 ? DiskRelocSymbol::kCryptoAesmc : DiskRelocSymbol::kCryptoAesimc,
+                   rd,
+                   rn);
+}
+
+void LiteTranslator::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opcode) {
+  if (opcode == 0b100 || opcode == 0b101) {
+    const bool is_h2 = (opcode == 0b101);
+    if (rvv128_enabled_ && HostRva23Caps().zvknhb) {
+      // Hardware Zvknhb SHA-256 4-round compression (vsha2cl.vv + vsha2ch.vv).
+      // ARM64 holds X={a,b,c,d} and Y={e,f,g,h} in little-endian lane order 0..3.
+      // Zvknhb expects vs2={f,e,b,a} ({a@b@e@f}) and vd={h,g,d,c} ({c@d@g@h})
+      // at SEW=32, vl=4. Rotating each 64-bit half by 32 bits swaps adjacent
+      // 32-bit words cleanly in a single Zbb RORI instruction.
+      const uint8_t x_reg = is_h2 ? rn : rd;
+      const uint8_t y_reg = is_h2 ? rd : rn;
+      const int32_t x_off = SimdRegOffset(x_reg);
+      const int32_t y_off = SimdRegOffset(y_reg);
+      const int32_t d_off = SimdRegOffset(rd);
+
+      ScopedTemp tmp(&reg_cache_);
+      as_.Addi(as_.sp, as_.sp, -32);
+
+      // Pack v_abef = {f, e, b, a} at [sp + 0..15].
+      as_.Ld(tmp, {.base = Rv64RegisterCache::kStateReg, .disp = y_off});
+      as_.Rori(tmp, tmp, 32);
+      as_.Sd(tmp, {.base = as_.sp, .disp = 0});
+      as_.Ld(tmp, {.base = Rv64RegisterCache::kStateReg, .disp = x_off});
+      as_.Rori(tmp, tmp, 32);
+      as_.Sd(tmp, {.base = as_.sp, .disp = 8});
+
+      // Pack v_cdgh = {h, g, d, c} at [sp + 16..31].
+      as_.Ld(tmp, {.base = Rv64RegisterCache::kStateReg, .disp = y_off + 8});
+      as_.Rori(tmp, tmp, 32);
+      as_.Sd(tmp, {.base = as_.sp, .disp = 16});
+      as_.Ld(tmp, {.base = Rv64RegisterCache::kStateReg, .disp = x_off + 8});
+      as_.Rori(tmp, tmp, 32);
+      as_.Sd(tmp, {.base = as_.sp, .disp = 24});
+
+      as_.Vsetivli(as_.zero, 4, Asm::Vsew::kE32);
+      EmitLoadVReg(&as_, as_.v1, rm, 2);
+      as_.Vle32V(as_.v2, as_.sp);
+      as_.Addi(Rv64RegisterCache::kScratchReg, as_.sp, 16);
+      as_.Vle32V(as_.v3, Rv64RegisterCache::kScratchReg);
+
+      // Rounds 0..1 (W[0..1]): v3 <- {a2,b2,e2,f2}, v2 remains {c2,d2,g2,h2}.
+      as_.Vsha2clVV(as_.v3, as_.v2, as_.v1);
+      // Rounds 2..3 (W[2..3]): v2 <- {a4,b4,e4,f4}, v3 remains {c4,d4,g4,h4}.
+      as_.Vsha2chVV(as_.v2, as_.v3, as_.v1);
+
+      as_.Vse32V(as_.v2, as_.sp);
+      as_.Addi(Rv64RegisterCache::kScratchReg, as_.sp, 16);
+      as_.Vse32V(as_.v3, Rv64RegisterCache::kScratchReg);
+
+      // Unpack either X_new={a4,b4,c4,d4} (SHA256H) or Y_new={e4,f4,g4,h4} (SHA256H2).
+      const int32_t half_off = is_h2 ? 0 : 8;
+      as_.Ld(tmp, {.base = as_.sp, .disp = half_off});
+      as_.Rori(tmp, tmp, 32);
+      as_.Sd(tmp, {.base = Rv64RegisterCache::kStateReg, .disp = d_off});
+      as_.Ld(tmp, {.base = as_.sp, .disp = 16 + half_off});
+      as_.Rori(tmp, tmp, 32);
+      as_.Sd(tmp, {.base = Rv64RegisterCache::kStateReg, .disp = d_off + 8});
+
+      as_.Addi(as_.sp, as_.sp, 32);
+      return;
+    }
+
+    EmitCryptoThunk3(is_h2 ? DiskRelocSymbol::kCryptoSha256H2 : DiskRelocSymbol::kCryptoSha256H,
+                     rd,
+                     rn,
+                     rm);
+    return;
+  }
+
+  switch (opcode) {
+    case 0b000:
+      EmitCryptoThunk3(DiskRelocSymbol::kCryptoSha1C, rd, rn, rm);
+      return;
+    case 0b001:
+      EmitCryptoThunk3(DiskRelocSymbol::kCryptoSha1P, rd, rn, rm);
+      return;
+    case 0b010:
+      EmitCryptoThunk3(DiskRelocSymbol::kCryptoSha1M, rd, rn, rm);
+      return;
+    case 0b011:
+      EmitCryptoThunk3(DiskRelocSymbol::kCryptoSha1Su0, rd, rn, rm);
+      return;
+    case 0b110:
+      EmitCryptoThunk3(DiskRelocSymbol::kCryptoSha256Su1, rd, rn, rm);
+      return;
+    default:
+      EmitInterpreterFallback(/*ends_region=*/false);
+      return;
+  }
+}
+
+void LiteTranslator::CryptoSha2Reg(uint8_t rd, uint8_t rn, uint8_t opcode) {
+  switch (opcode) {
+    case 0b00:
+      EmitCryptoThunk2(DiskRelocSymbol::kCryptoSha1H, rd, rn);
+      return;
+    case 0b01:
+      EmitCryptoThunk2(DiskRelocSymbol::kCryptoSha1Su1, rd, rn);
+      return;
+    case 0b10:
+      EmitCryptoThunk2(DiskRelocSymbol::kCryptoSha256Su0, rd, rn);
+      return;
+    default:
+      EmitInterpreterFallback(/*ends_region=*/false);
+      return;
+  }
 }
 
 }  // namespace berberis

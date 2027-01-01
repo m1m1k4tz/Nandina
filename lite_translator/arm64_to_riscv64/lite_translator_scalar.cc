@@ -885,8 +885,13 @@ LiteTranslator::Register LiteTranslator::MoveWideKeep(Register current,
 }
 
 LiteTranslator::Register LiteTranslator::PcRelAddr(bool is_adrp, int64_t offset) {
-  uint64_t base = is_adrp ? (pc_ & ~uint64_t{0xfff}) : pc_;
-  return GetImm(base + static_cast<uint64_t>(offset));
+  Register dst = reg_cache_.AllocTemp();
+  if (is_adrp) {
+    EmitLoadGuestPageAddr(dst, static_cast<uint32_t>(pc_ - start_pc_), offset);
+  } else {
+    EmitLoadGuestAddr(dst, pc_ + static_cast<uint64_t>(offset));
+  }
+  return dst;
 }
 
 LiteTranslator::Register LiteTranslator::Bitfield(BitfieldOpcode opcode,
@@ -1461,7 +1466,7 @@ LiteTranslator::Register LiteTranslator::LoadLiteral(LoadStoreSize size,
                                                      int64_t offset) {
   GuestAddr target = pc_ + static_cast<uint64_t>(offset);
   Register dst = reg_cache_.AllocTemp();
-  as_.Li(Rv64RegisterCache::kScratchReg, target);
+  EmitLoadGuestAddr(Rv64RegisterCache::kScratchReg, target);
   as_.SetRecoveryPoint(MakeRecoveryLabel());
   if (size == LoadStoreSize::k64bit) {
     as_.Ld(dst, {.base = Rv64RegisterCache::kScratchReg, .disp = 0});

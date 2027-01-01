@@ -3,9 +3,9 @@
 [![RISC-V64 CI](https://github.com/m1m1k4tz/Nandina/actions/workflows/ci-riscv64.yml/badge.svg)](https://github.com/m1m1k4tz/Nandina/actions/workflows/ci-riscv64.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**ARM64 (`arm64-v8a`) → RISC-V64 (`rv64gcv_zba_zbb` + runtime RVA23 fast-paths) Android NativeBridge and single-pass DynaRec (`v0.2.0`).**
+**ARM64 (`arm64-v8a`) → RISC-V64 (`rv64gcv_zba_zbb` + runtime RVA23 & Vector Crypto fast-paths) Android NativeBridge and single-pass DynaRec (`v0.3.0`).**
 
-Project Nandina enables unmodified 64-bit ARM (`arm64-v8a`) Android applications, dynamic JNI `.so` libraries, embedded ARM64 JITs (V8/WebView, Hermes, LuaJIT, Mono, Flutter), and static/dynamic Linux ELF executables to run on 64-bit RISC-V (`riscv64`) Android devices and Linux hosts. Forked from Digitalis / AOSP Berberis (`android16`), Nandina is licensed under **Apache-2.0** with zero GPL/LGPL dependencies.
+Project Nandina enables unmodified 64-bit ARM (`arm64-v8a`) Android applications, dynamic JNI `.so` libraries, embedded ARM64 JITs (V8/WebView, Hermes, LuaJIT, Mono, Flutter), and static or dynamic Linux `aarch64-linux-gnu` ELF executables (`PT_INTERP`) to run on 64-bit RISC-V (`riscv64`) Android devices and Linux hosts. Forked from Digitalis / AOSP Berberis (`android16`), Nandina is licensed under **Apache-2.0** with zero GPL/LGPL dependencies.
 
 ---
 
@@ -17,13 +17,13 @@ Nandina pairs a bit-exact Tier-0 C++ ARM64 interpreter with a single-pass RV64GC
 |---|---|---|
 | **A64 Decoder & Semantics** | `decoder/` | Shared 32-bit ARM64 decoder driving `SemanticsPlayer<Visitor>` across both execution tiers. |
 | **Tier-0 C++ Interpreter** | `interpreter/arm64/` | Full ARM64 reference interpreter with RV64 `frm`/`fflags` FPCR/FPSR synchronization and fault-recovery tables (`faulty_memory_accesses_riscv64.cc`). |
-| **RV64GCV Assembler** | `assembler/` | JSON-driven (`gen_asm.py`) `berberis::rv64i::Assembler` covering RV64GC, `Zba`, `Zbb`, `LR`/`SC`/`AMO*`, `fence`/`fence.i`, and RVV 1.0 (`vsetivli`, unit-stride loads/stores, integer/FP vector ops), verified against `llvm-mc`. |
-| **Single-Pass DynaRec** | `lite_translator/arm64_to_riscv64/` | Direct A64 → RV64GCV single-pass translator for scalar ALU, branches, loads/stores, atomics, FP, and NEON (RVV 1.0 + scalar/SWAR fallback), with runtime-probed **RVA23 fast-paths** (`HostRva23Caps`: `Zicond`, `Zfa`, `Zvbb`, `Zalasr`) and direct embedded-JIT **`IC IVAU` / `IC IALLU` / `ISB`** self-modifying code handling. Any unimplemented `SemanticsPlayer` callback falls back cleanly to the Tier-0 interpreter per instruction. |
-| **Translation Cache & Dispatch** | `runtime_primitives/`, `code_gen_lib/all_to_riscv64/`, `runtime/` | Two-level atomic `TranslationCache` (`kInterpreted` → `kLiteTranslated`), direct/indirect dispatch chaining (`EmitDirectDispatch` / `EmitIndirectDispatch`), 64-byte cacheline invalidation (`InvalidateGuestRange`) on `IC IVAU` + unchained dispatch exits on `ISB`, pending-signal checks at region exits, `__riscv_flush_icache` coherency, and `WrapGuestFunction` RV64 trampoline stubs. |
-| **OS, Signals & Threads** | `guest_os_primitives/`, `kernel_api/arm64/` | Guest thread lifecycle, asm-generic ARM64 ↔ RISC-V64 syscall translation, `mprotect`/`munmap` code-cache invalidation, and RV64 `ucontext_t` ↔ ARM64 `sigcontext` signal marshaling (including V8/Mono-style `PROT_NONE` guard-page `SIGSEGV` recovery). |
+| **RV64GCV Assembler** | `assembler/` | JSON-driven (`gen_asm.py`) `berberis::rv64i::Assembler` covering RV64GC, `Zba`, `Zbb`, `LR`/`SC`/`AMO*`, `fence`/`fence.i`, RVV 1.0, RVA23 (`Zicond`, `Zfa`, `Zvbb`, `Zalasr`), and Vector Crypto (`Zvkned`, `Zvknhb`, `Zvbc`), verified against `llvm-mc` and ratified encodings. |
+| **Single-Pass DynaRec** | `lite_translator/arm64_to_riscv64/` | Direct A64 → RV64GCV single-pass translator for scalar ALU, branches, loads/stores, atomics, FP, NEON (RVV 1.0 + scalar/SWAR fallback), and ARMv8 Crypto (`AESE`/`AESD`/`AESMC`/`AESIMC`, `PMULL`/`PMULL2`, `SHA256*`, `SHA1*`) with runtime-probed **RVA23 & Vector Crypto fast-paths** (`HostRva23Caps`: `Zicond`, `Zfa`, `Zvbb`, `Zalasr`, `Zvkned`, `Zvknhb`, `Zvbc`), compiled C++ crypto intrinsic thunks (zero `InterpretInsn` bailouts), and embedded-JIT **`IC IVAU` / `IC IALLU` / `ISB`** self-modifying code handling. |
+| **Translation Cache & Persistent Disk Cache** | `runtime_primitives/`, `code_gen_lib/all_to_riscv64/`, `runtime/` | Two-level atomic `TranslationCache` (`kInterpreted` → `kLiteTranslated`), symbolic-relocation **persistent on-disk JIT cache** (`runtime/disk_translation_cache.{h,cc}`, enabled via `NANDINA_CACHE_DIR`, verified with 64-bit FNV-1a checksums and atomic `rename()`, invalidated on `IC IVAU`/`mprotect`), direct/indirect dispatch chaining, pending-signal checks at region exits, `__riscv_flush_icache` coherency, and `WrapGuestFunction` RV64 trampoline stubs. |
+| **OS, Signals & Dynamic Linux Loader** | `guest_os_primitives/`, `guest_loader/`, `kernel_api/arm64/`, `program_runner/` | Guest thread lifecycle, asm-generic ARM64 ↔ RISC-V64 syscall translation, RV64 `ucontext_t` ↔ ARM64 `sigcontext` signal marshaling, and dynamic Linux `aarch64` `ET_DYN` + `PT_INTERP` execution (`/lib/ld-linux-aarch64.so.1` + `/etc/ld.so.cache` + `/lib/aarch64-linux-gnu/*` redirected via `NANDINA_SYSROOT`) with `tools/register_binfmt_arm64.sh`. |
 | **NativeBridge, JNI & Proxies** | `native_bridge/`, `jni/`, `proxy_loader/`, `android_api/` | Shared `libnandina.so` exporting `android::NativeBridgeCallbacks NativeBridgeItf`, 229-slot shadow `JNIEnv` / `JavaVM` bridging (AAPCS64 `va_list` `Call*MethodV` → `Call*MethodA` forwarding and `RegisterNatives` guest callback wrapping), 22 NDK proxy libraries (`libberberis_proxy_*`), plus 11 `digitalis_extra_proxy` fast-path trampoline libraries. |
 | **AOSP Integration Kit** | `aosp_patches/` | Automated, idempotent `frameworks/libs/native_bridge_support` RV64 host patcher (`apply_aosp_riscv64_native_bridge.py`), `local_manifest_nandina.xml`, and Soong/`PRODUCT_PACKAGES` validation. |
-| **Benchmarks & Guest JIT Tests** | `examples/`, `tests/` | Self-contained ARM64 24-bit ANSI CLI raymarcher (`examples/raymarcher_arm64.cc`), freestanding cross-compiled ARM64 `ET_DYN` JNI `.so` simulation (`tests/guest_jni_test_lib_arm64.cc`, `tests/nandina_phase4_dynamic_apk_sim_test.cc`), and end-to-end embedded mini-JIT SMC (`IC IVAU`/`ISB`) + guard-page `SIGSEGV` trap torture test (`tests/guest_minijit_smc_test_arm64.cc`). |
+| **Benchmarks & Guest Tests** | `examples/`, `tests/` | ARM64 24-bit ANSI CLI raymarcher (`examples/raymarcher_arm64.cc`), freestanding ARM64 `ET_DYN` JNI `.so` simulation (`tests/guest_jni_test_lib_arm64.cc`), embedded mini-JIT SMC + guard-page `SIGSEGV` test (`tests/guest_minijit_smc_test_arm64.cc`), dynamically linked `aarch64-linux-gnu` C++17 guest test (`tests/guest_dynamic_linux_test_arm64.cc`), Vector Crypto NIST lockstep tests (`tests/nandina_phase6_crypto_test.cc`), and ASLR-shifted disk JIT cache tests (`tests/nandina_phase6_disk_cache_test.cc`). |
 
 ### Locked RV64 Host Register Map
 
@@ -89,18 +89,20 @@ cmake --build build-riscv64 --target \
   nandina_host_tests \
   nandina_test_guest_jni \
   raymarcher_arm64_target \
-  guest_minijit_smc_test_arm64_target
+  guest_minijit_smc_test_arm64_target \
+  guest_dynamic_linux_test_arm64_target
 ```
 
 This produces:
 - `build-riscv64/libnandina.so` — Shared Android NativeBridge library exporting `NativeBridgeItf` and shadow `JNIEnv`
-- `build-riscv64/nandina_program_runner_arm64` — Standalone ARM64 ELF runner
+- `build-riscv64/nandina_program_runner_arm64` — Standalone ARM64 ELF runner (static `ET_EXEC` and dynamic `ET_DYN` `PT_INTERP` via `NANDINA_SYSROOT`)
 - `build-riscv64/libnandina_test_guest_jni.so` — Cross-compiled freestanding `arm64-v8a` dynamic `.so` exercising `R_AARCH64_RELATIVE` + `R_AARCH64_JUMP_SLOT`/`GLOB_DAT`, `JNI_OnLoad`, `RegisterNatives`, 128-bit NEON, imported host proxy FMA trampolines, and AAPCS64 `CallIntMethodV`
 - `build-riscv64/raymarcher_arm64` — Official `-O2 -static` ARM64 3D raymarcher benchmark
 - `build-riscv64/guest_minijit_smc_test_arm64` — End-to-end ARM64 embedded mini-JIT SMC (`DC CVAU` / `IC IVAU` / `ISB`, zero `mprotect`) + `PROT_NONE` guard-page `SIGSEGV` trap-handler torture test
-- `build-riscv64/nandina_host_tests` — Full Phase 1–5 unit, assembler, lockstep DynaRec, `IC IVAU`/`ISB` SMC, `dlopen("libnandina.so")` NativeBridge/JNI, and dynamic `.so` APK simulation test suite
+- `build-riscv64/guest_dynamic_linux_test_arm64` — Dynamically linked (non-`-static`, `ET_DYN` PIE with `PT_INTERP=/lib/ld-linux-aarch64.so.1`) AArch64 C++17 test exercising `libc.so.6`, `libm.so.6`, `libstdc++.so.6`, `auxv`, `uname`, and TLS under `NANDINA_SYSROOT`
+- `build-riscv64/nandina_host_tests` — Full Phase 1–6 unit, assembler, Vector Crypto NIST lockstep, persistent disk JIT cache, `IC IVAU`/`ISB` SMC, `dlopen("libnandina.so")` NativeBridge/JNI, and dynamic `.so` APK simulation test suite
 
-### Run Host Tests & Mini-JIT SMC Tests Under QEMU (RVA22 & RVA23)
+### Run Host Tests, Dynamic Linux Runner & Mini-JIT Tests Under QEMU (RVA22 & RVA23)
 
 ```bash
 # Profile 1: RVA22 + RVV 1.0 vector codegen
@@ -115,19 +117,28 @@ NANDINA_RVA23=0 NANDINA_RVV=0 qemu-riscv64-static \
   -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
   ./build-riscv64/nandina_host_tests
 
-# Profile 3: RVA23 fast-paths (pass extensions supported by your QEMU build)
+# Profile 3: RVA23 + Vector Crypto fast-paths (pass extensions supported by your QEMU build)
 NANDINA_RVA23=1 NANDINA_RVV=1 qemu-riscv64-static \
   -L /usr/riscv64-linux-gnu \
-  -cpu rv64,v=true,vlen=128,zba=true,zbb=true,zicond=true,zfa=true,zvbb=true \
+  -cpu rv64,v=true,vlen=128,zba=true,zbb=true,zicond=true,zfa=true,zvbb=true,zvkned=true,zvknhb=true,zvbc=true \
   ./build-riscv64/nandina_host_tests
 
-# Embedded mini-JIT SMC (IC IVAU/ISB) + guard-page SIGSEGV recovery test
-for mode in interpreter lite; do
-  NANDINA_MODE="${mode}" qemu-riscv64-static \
-    -L /usr/riscv64-linux-gnu \
-    -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
-    ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/guest_minijit_smc_test_arm64
-done
+# Dynamic Linux aarch64 C++17 executable (PT_INTERP under NANDINA_SYSROOT)
+NANDINA_SYSROOT=/usr/aarch64-linux-gnu qemu-riscv64-static \
+  -L /usr/riscv64-linux-gnu \
+  -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
+  ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/guest_dynamic_linux_test_arm64
+
+# Persistent on-disk JIT cache (cold populate -> warm reload)
+NANDINA_CACHE_DIR=/tmp/nandina_jit_cache qemu-riscv64-static \
+  -L /usr/riscv64-linux-gnu \
+  -cpu rv64,v=true,vlen=128,zba=true,zbb=true \
+  ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/raymarcher_arm64 --checksum
+
+# Optional: register binfmt_misc on a native RISC-V64 Linux host
+sudo ./tools/register_binfmt_arm64.sh register \
+  --runner ./build-riscv64/nandina_program_runner_arm64 \
+  --sysroot /usr/aarch64-linux-gnu
 ```
 
 ### Run the Official ARM64 3D Raymarcher Demo & Checksum Benchmark
@@ -171,8 +182,11 @@ Nandina accepts `NANDINA_*` environment variables (and Android `nandina.*` / `ro
 |---|---|---|
 | `NANDINA_MODE` (`BERBERIS_MODE`) | `nandina.mode` (`berberis.mode`) | `lite` / `lite-only` (default): single-pass RV64 DynaRec.<br>`interpret-only` / `interpreter`: force Tier-0 C++ interpreter only. |
 | `NANDINA_RVV` / `NANDINA_DISABLE_RVV` | — | Set `NANDINA_RVV=0` or `NANDINA_DISABLE_RVV=1` to disable RVV 1.0 vector codegen in `lite_translator/arm64_to_riscv64` and force scalar/SWAR NEON paths (even when `AT_HWCAP` advertises `V` with `vlenb >= 16`). Default (`NANDINA_RVV=1`) enables RVV 1.0 when supported by hardware. |
-| `NANDINA_RVA23` | — | Master toggle for runtime-detected **RVA23** fast-paths (`HostRva23Caps`). Set `NANDINA_RVA23=0` to force baseline RVA22 codegen; set `NANDINA_RVA23=1` (default when supported by host hwprobe) to enable detected RVA23 extensions. |
-| `NANDINA_ZICOND`, `NANDINA_ZFA`, `NANDINA_ZVBB`, `NANDINA_ZALASR` | — | Per-extension overrides (`0` = force off, `1` = force on) for individual RVA23 fast-paths (`Zicond` branchless conditional select, `Zfa` FP min/max/round/imm, `Zvbb` vector bitmanip, `Zalasr` load-acquire/store-release). |
+| `NANDINA_RVA23` | `ro.nandina.rva23` | Master toggle for runtime-detected **RVA23 & Vector Crypto** fast-paths (`HostRva23Caps`). Set `NANDINA_RVA23=0` to force baseline RVA22 codegen; default (`1`) enables detected extensions. |
+| `NANDINA_ZICOND`, `NANDINA_ZFA`, `NANDINA_ZVBB`, `NANDINA_ZALASR` | `ro.nandina.*` | Per-extension overrides (`0` = force off, `1` = force on) for RVA23 fast-paths (`Zicond` branchless select, `Zfa` FP min/max/round/imm, `Zvbb` vector bitmanip, `Zalasr` load-acquire/store-release). |
+| `NANDINA_ZVKNED`, `NANDINA_ZVKNHB`, `NANDINA_ZVBC` | `ro.nandina.*` | Per-extension overrides (`0` = force off, `1` = force on) for RVA23 Vector Crypto fast-paths (`Zvkned` AES, `Zvknhb` SHA-256, `Zvbc` carryless multiply for `PMULL`/`PMULL2`). When disabled or unsupported, Nandina routes ARMv8 crypto to compiled C++ intrinsic thunks with zero `InterpretInsn` bailouts. |
+| `NANDINA_CACHE_DIR` / `NANDINA_DISK_CACHE` | — | Set `NANDINA_CACHE_DIR=<dir>` to enable the persistent on-disk RV64 JIT translation cache (keyed by module hash, ABI version, `HostRva23Caps` bitmask, and RVV state; symbolic relocations only; 64-bit FNV-1a checksum + atomic `rename()`). Disabled cleanly when unset or `NANDINA_DISK_CACHE=0`. |
+| `NANDINA_SYSROOT` | — | Guest ARM64 Linux sysroot directory (e.g. `/usr/aarch64-linux-gnu`) used by `nandina_program_runner_arm64` to resolve `PT_INTERP` (`/lib/ld-linux-aarch64.so.1`) and redirect `/etc/ld.so.cache`, `/etc/ld.so.preload`, and `/lib/aarch64-linux-gnu/*` opens. Also configurable via `-r <sysroot>`. |
 | `NANDINA_FLAGS` (`BERBERIS_FLAGS`) | `ro.nandina.flags` (`ro.berberis.flags`) | Comma-separated runtime flags, e.g. `disable-ir-check`, `disable-reg-map`, `verbose-translation`, `accurate-sigsegv`, `top-byte-ignore`, `print-translated-addrs`. |
 | `NANDINA_TRACING` (`BERBERIS_TRACING`) | `nandina.tracing` (`berberis.tracing`) | Enable runtime tracing diagnostics. |
 | `NANDINA_PROFILING` (`BERBERIS_PROFILING`) | `nandina.profiling` (`berberis.profiling`) | Enable perf/profiling map output for translated regions. |

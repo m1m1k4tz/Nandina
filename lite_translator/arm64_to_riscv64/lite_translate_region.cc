@@ -188,8 +188,9 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
     translator.StartInstruction(pc, insn_flags_live);
     uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(pc));
     translator.EndInstruction();
-    pc += insn_size;
-    ++insn_count;
+    uint32_t extra = translator.extra_consumed_bytes();
+    pc += insn_size + extra;
+    insn_count += 1u + (extra / 4u);
   }
 
   translator.FinishRegion(pc);

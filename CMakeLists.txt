@@ -240,6 +240,7 @@ set(NANDINA_CORE_SRCS
 
   # runtime (arm64 on riscv64)
   runtime/berberis.cc
+  runtime/disk_translation_cache.cc
   runtime/execute_guest.cc
   runtime/execute_guest_call.cc
   runtime/runtime_library.cc
@@ -520,8 +521,43 @@ if(NANDINA_AARCH64_CXX)
   set_tests_properties(nandina_phase5_minijit_smc_test_lite PROPERTIES
     ENVIRONMENT "NANDINA_MODE=lite"
   )
+
+  # Phase 6: Dynamically linked (non-static, ET_DYN PIE with PT_INTERP)
+  # AArch64 Linux C++17 guest test binary executed under NANDINA_SYSROOT.
+  set(NANDINA_DYNAMIC_LINUX_TEST_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/guest_dynamic_linux_test_arm64")
+  add_custom_command(
+    OUTPUT ${NANDINA_DYNAMIC_LINUX_TEST_ARM64}
+    COMMAND ${NANDINA_AARCH64_CXX}
+      -std=c++17
+      -O2
+      -fPIE
+      -pie
+      -Wall
+      -Wextra
+      -fno-exceptions
+      -fno-rtti
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_dynamic_linux_test_arm64.cc
+      -lm
+      -o ${NANDINA_DYNAMIC_LINUX_TEST_ARM64}
+    DEPENDS
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_dynamic_linux_test_arm64.cc
+    COMMENT "Cross-compiling dynamic Linux AArch64 C++17 guest test (guest_dynamic_linux_test_arm64)"
+  )
+  add_custom_target(guest_dynamic_linux_test_arm64_target ALL
+    DEPENDS ${NANDINA_DYNAMIC_LINUX_TEST_ARM64}
+  )
+
+  if(EXISTS "/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1")
+    add_test(
+      NAME nandina_phase6_dynamic_linux_test
+      COMMAND nandina_program_runner_arm64 "${NANDINA_DYNAMIC_LINUX_TEST_ARM64}" ctest
+    )
+    set_tests_properties(nandina_phase6_dynamic_linux_test PROPERTIES
+      ENVIRONMENT "NANDINA_MODE=lite;NANDINA_SYSROOT=/usr/aarch64-linux-gnu"
+    )
+  endif()
 else()
-  message(STATUS "aarch64-linux-gnu-g++ not found; skipping raymarcher_arm64 and guest_minijit_smc_test_arm64 targets")
+  message(STATUS "aarch64-linux-gnu-g++ not found; skipping raymarcher_arm64, guest_minijit_smc_test_arm64, and guest_dynamic_linux_test_arm64 targets")
 endif()
 
 set(NANDINA_GTEST_DIR "/usr/src/googletest" CACHE PATH "Path to googletest sources")
@@ -535,6 +571,8 @@ if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
     tests/nandina_phase3_native_bridge_test.cc
     tests/nandina_phase5_rva23_asm_test.cc
     tests/nandina_phase5_rva23_lockstep_test.cc
+    tests/nandina_phase6_crypto_test.cc
+    tests/nandina_phase6_disk_cache_test.cc
     assembler/rv64_assembler_test.cc
     lite_translator/arm64_to_riscv64/lite_translator_arm64_to_riscv64_lockstep_test.cc
     guest_state/arm64/get_cpu_state_test.cc

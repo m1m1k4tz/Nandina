@@ -60,7 +60,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld"
 
-      - name: Build libnandina.so, program runner, host tests, guest JNI .so, mini-JIT test, and raymarcher
+      - name: Build libnandina.so, program runner, host tests, guest JNI .so, mini-JIT test, dynamic Linux guest test, and raymarcher
         run: |
           cmake --build build-riscv64 --target \
             nandina \
@@ -68,11 +68,15 @@ jobs:
             nandina_host_tests \
             nandina_test_guest_jni \
             raymarcher_arm64_target \
-            guest_minijit_smc_test_arm64_target
+            guest_minijit_smc_test_arm64_target \
+            guest_dynamic_linux_test_arm64_target
 
-      - name: Verify libnandina.so exports NativeBridgeItf
+      - name: Verify libnandina.so exports NativeBridgeItf & binfmt script syntax
         run: |
           nm -D build-riscv64/libnandina.so | grep -w NativeBridgeItf
+          bash -n tools/register_binfmt_arm64.sh
+          readelf -l build-riscv64/guest_dynamic_linux_test_arm64 | grep -q 'INTERP'
+          readelf -l build-riscv64/guest_dynamic_linux_test_arm64 | grep -q 'DYNAMIC'
 
       - name: Validate AOSP native_bridge_support RV64 patcher (--self-test & --dry-run)
         run: |
@@ -86,7 +90,7 @@ jobs:
             --work-dir build-riscv64/nbs_dry_run \
             --dry-run
 
-      - name: Probe QEMU RVA23 CPU extensions (zicond, zfa, zvbb, zalasr)
+      - name: Probe QEMU RVA23 & Vector Crypto CPU extensions (zicond, zfa, zvbb, zalasr, zvkned, zvknhb, zvbc)
         run: |
           set -euo pipefail
           qemu-riscv64-static --version
@@ -102,7 +106,7 @@ jobs:
                 -L /usr/riscv64-linux-gnu \
                 -cpu "${BASE_CPU},${ext}=true" \
                 ./build-riscv64/nandina_host_tests --gtest_list_tests >/dev/null 2>&1; then
-              echo "QEMU supports RVA23 extension: ${ext}=true -> ${env_var}=1"
+              echo "QEMU supports extension: ${ext}=true -> ${env_var}=1"
               RVA23_CPU="${RVA23_CPU},${ext}=true"
               RVA23_ENV="${RVA23_ENV} ${env_var}=1"
             else
@@ -115,6 +119,9 @@ jobs:
           probe_ext zfa    NANDINA_ZFA
           probe_ext zvbb   NANDINA_ZVBB
           probe_ext zalasr NANDINA_ZALASR
+          probe_ext zvkned NANDINA_ZVKNED
+          probe_ext zvknhb NANDINA_ZVKNHB
+          probe_ext zvbc   NANDINA_ZVBC
 
           echo "BASE_CPU=${BASE_CPU}" >> "$GITHUB_ENV"
           echo "RVA23_CPU=${RVA23_CPU}" >> "$GITHUB_ENV"
@@ -136,7 +143,7 @@ jobs:
             -cpu "${BASE_CPU}" \
             ./build-riscv64/nandina_host_tests
 
-      - name: Run nandina_host_tests [Profile 3: RVA23 Fast-Paths]
+      - name: Run nandina_host_tests [Profile 3: RVA23 + Vector Crypto Fast-Paths]
         run: |
           # shellcheck disable=SC2086
           env ${RVA23_ENV} qemu-riscv64-static \
@@ -169,7 +176,26 @@ jobs:
             -cpu "${RVA23_CPU}" \
             "${RUNNER}" "${TEST_BIN}"
 
-      - name: Run ARM64 raymarcher 4-way checksum parity (interpreter vs RVA22 RVV=0 vs RVA22 RVV=1 vs RVA23)
+      - name: Run dynamic Linux aarch64 C++17 test (PT_INTERP under NANDINA_SYSROOT)
+        run: |
+          set -euo pipefail
+          RUNNER=./build-riscv64/nandina_program_runner_arm64
+          DYN_BIN=./build-riscv64/guest_dynamic_linux_test_arm64
+
+          echo "=== dynamic aarch64 C++17 (lite RVA22) ==="
+          NANDINA_MODE=lite NANDINA_RVA23=0 NANDINA_RVV=1 \
+            NANDINA_SYSROOT=/usr/aarch64-linux-gnu \
+            qemu-riscv64-static -L /usr/riscv64-linux-gnu -cpu "${BASE_CPU}" \
+            "${RUNNER}" "${DYN_BIN}" ci-rva22
+
+          echo "=== dynamic aarch64 C++17 (lite RVA23) ==="
+          # shellcheck disable=SC2086
+          env NANDINA_MODE=lite ${RVA23_ENV} \
+            NANDINA_SYSROOT=/usr/aarch64-linux-gnu \
+            qemu-riscv64-static -L /usr/riscv64-linux-gnu -cpu "${RVA23_CPU}" \
+            "${RUNNER}" "${DYN_BIN}" ci-rva23
+
+      - name: Run ARM64 raymarcher checksum parity (interpreter, RVA22 RVV=0/1, RVA23, and cold vs warm NANDINA_CACHE_DIR)
         run: |
           set -euo pipefail
 
@@ -177,30 +203,50 @@ jobs:
           QEMU_RVA23=(qemu-riscv64-static -L /usr/riscv64-linux-gnu -cpu "${RVA23_CPU}")
           RUNNER=./build-riscv64/nandina_program_runner_arm64
           BENCH=./build-riscv64/raymarcher_arm64
+          CACHE_DIR="${RUNNER_TEMP:-/tmp}/nandina_ci_jit_cache"
+          rm -rf "${CACHE_DIR}"
+          mkdir -p "${CACHE_DIR}"
 
           out_interp=$(NANDINA_MODE=interpreter "${QEMU_RVA22[@]}" "${RUNNER}" "${BENCH}" --checksum)
-          echo "=== 1/4 interpreter ==="
+          echo "=== 1/6 interpreter ==="
           echo "${out_interp}"
           ck_interp=$(printf '%s\n' "${out_interp}" | sed -n 's/^CHECKSUM=//p')
 
           out_rva22_rvv0=$(NANDINA_MODE=lite NANDINA_RVA23=0 NANDINA_RVV=0 "${QEMU_RVA22[@]}" "${RUNNER}" "${BENCH}" --checksum)
-          echo "=== 2/4 lite RVA22 (NANDINA_RVV=0) ==="
+          echo "=== 2/6 lite RVA22 (NANDINA_RVV=0) ==="
           echo "${out_rva22_rvv0}"
           ck_rva22_rvv0=$(printf '%s\n' "${out_rva22_rvv0}" | sed -n 's/^CHECKSUM=//p')
 
           out_rva22_rvv1=$(NANDINA_MODE=lite NANDINA_RVA23=0 NANDINA_RVV=1 "${QEMU_RVA22[@]}" "${RUNNER}" "${BENCH}" --checksum)
-          echo "=== 3/4 lite RVA22 (NANDINA_RVV=1) ==="
+          echo "=== 3/6 lite RVA22 (NANDINA_RVV=1) ==="
           echo "${out_rva22_rvv1}"
           ck_rva22_rvv1=$(printf '%s\n' "${out_rva22_rvv1}" | sed -n 's/^CHECKSUM=//p')
 
           # shellcheck disable=SC2086
           out_rva23=$(env NANDINA_MODE=lite ${RVA23_ENV} "${QEMU_RVA23[@]}" "${RUNNER}" "${BENCH}" --checksum)
-          echo "=== 4/4 lite RVA23 (${RVA23_ENV}) ==="
+          echo "=== 4/6 lite RVA23 (${RVA23_ENV}) ==="
           echo "${out_rva23}"
           ck_rva23=$(printf '%s\n' "${out_rva23}" | sed -n 's/^CHECKSUM=//p')
+
+          # shellcheck disable=SC2086
+          out_cold=$(env NANDINA_MODE=lite ${RVA23_ENV} NANDINA_CACHE_DIR="${CACHE_DIR}" "${QEMU_RVA23[@]}" "${RUNNER}" "${BENCH}" --checksum)
+          echo "=== 5/6 lite RVA23 cold disk cache (${CACHE_DIR}) ==="
+          echo "${out_cold}"
+          ck_cold=$(printf '%s\n' "${out_cold}" | sed -n 's/^CHECKSUM=//p')
+          cache_files=$(find "${CACHE_DIR}" -maxdepth 1 -name '*.njit' | wc -l)
+          echo "Populated ${cache_files} .njit disk cache entries"
+          test "${cache_files}" -gt 0
+
+          # shellcheck disable=SC2086
+          out_warm=$(env NANDINA_MODE=lite ${RVA23_ENV} NANDINA_CACHE_DIR="${CACHE_DIR}" "${QEMU_RVA23[@]}" "${RUNNER}" "${BENCH}" --checksum)
+          echo "=== 6/6 lite RVA23 warm disk cache (${CACHE_DIR}) ==="
+          echo "${out_warm}"
+          ck_warm=$(printf '%s\n' "${out_warm}" | sed -n 's/^CHECKSUM=//p')
 
           test -n "${ck_interp}"
           test "${ck_interp}" = "${ck_rva22_rvv0}"
           test "${ck_interp}" = "${ck_rva22_rvv1}"
           test "${ck_interp}" = "${ck_rva23}"
-          echo "Verified bit-exact 4-way framebuffer checksum across interpreter, RVA22 RVV=0, RVA22 RVV=1, and RVA23: ${ck_interp}"
+          test "${ck_interp}" = "${ck_cold}"
+          test "${ck_interp}" = "${ck_warm}"
+          echo "Verified bit-exact 6-way framebuffer checksum across interpreter, RVA22 RVV=0/1, RVA23, and cold/warm disk cache: ${ck_interp}"

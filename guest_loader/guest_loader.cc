@@ -79,6 +79,66 @@ const char* FindPtInterp(const LoadedElfFile* loaded_executable) {
   return nullptr;
 }
 
+// region nandina
+bool IsLinuxDynamicInterpreter(const char* pt_interp) {
+  if (pt_interp == nullptr || pt_interp[0] == '\0') {
+    return false;
+  }
+  // Android Bionic dynamic executables use /system/bin/linker* or
+  // /apex/com.android.runtime/bin/linker*. Standard Linux dynamic executables
+  // use interpreters such as /lib/ld-linux-aarch64.so.1 or /lib/ld-musl-*.
+  return std::strncmp(pt_interp, "/system/", 8) != 0 &&
+         std::strncmp(pt_interp, "/apex/", 6) != 0;
+}
+
+std::string ResolveLinuxPtInterpPath(const char* pt_interp) {
+  auto try_under_root = [pt_interp](const char* raw_root) -> std::string {
+    if (raw_root == nullptr || raw_root[0] == '\0') {
+      return "";
+    }
+    std::string root(raw_root);
+    while (root.size() > 1 && root.back() == '/') {
+      root.pop_back();
+    }
+    const char* slash = std::strrchr(pt_interp, '/');
+    const char* base = (slash != nullptr) ? (slash + 1) : pt_interp;
+    const std::string candidates[] = {
+        root + pt_interp,
+        root + "/lib/" + base,
+        root + "/lib64/" + base,
+        root + "/lib/aarch64-linux-gnu/" + base,
+        root + "/usr/lib/aarch64-linux-gnu/" + base,
+    };
+    for (const auto& candidate : candidates) {
+      if (access(candidate.c_str(), R_OK) == 0) {
+        return candidate;
+      }
+    }
+    return "";
+  };
+
+  if (const char* sysroot = std::getenv("NANDINA_SYSROOT");
+      sysroot != nullptr && sysroot[0] != '\0') {
+    std::string found = try_under_root(sysroot);
+    if (!found.empty()) {
+      return found;
+    }
+    // Return canonical sysroot-prefixed path so TinyLoader reports a clear path on error.
+    std::string root(sysroot);
+    while (root.size() > 1 && root.back() == '/') {
+      root.pop_back();
+    }
+    return root + pt_interp;
+  }
+
+  // Fallback to common Debian/Ubuntu aarch64 cross-sysroot if present.
+  if (std::string fallback = try_under_root("/usr/aarch64-linux-gnu"); !fallback.empty()) {
+    return fallback;
+  }
+  return pt_interp;
+}
+// endregion
+
 void FillRandomBuf(uint8_t* buf, size_t size) {
   // arc4random was introduced in GLIBC 2.36
 #if defined(__GLIBC__) && ((__GLIBC__ < 2) || ((__GLIBC__ == 2) && (__GLIBC_MINOR__ < 36)))
@@ -413,6 +473,9 @@ void PatchLinkerProgname(const char* loader_path,
 
 }  // namespace
 
+std::string GetPtInterpPath();
+std::string GetVdsoPath();
+
 GuestLoader::GuestLoader() = default;
 
 GuestLoader::~GuestLoader() {
@@ -428,9 +491,9 @@ GuestLoader* GuestLoader::CreateInstance(const char* main_executable_path,
   TRACE(
       "GuestLoader::CreateInstance(main_executable_path=\"%s\", "
       "vdso_path=\"%s\", loader_path=\"%s\")",
-      main_executable_path,
-      vdso_path,
-      loader_path);
+      main_executable_path ? main_executable_path : "(null)",
+      vdso_path ? vdso_path : "(null)",
+      loader_path ? loader_path : "(null)");
 
   std::unique_ptr<GuestLoader> instance(new GuestLoader());
 
@@ -449,21 +512,32 @@ GuestLoader* GuestLoader::CreateInstance(const char* main_executable_path,
   // Initialize caller_addr_ to executable entry point.
   instance->caller_addr_ = instance->executable_elf_file_.entry_point();
 
-  // Real pt_interp is only used to distinguish static executables.
-  bool is_static_executable = (FindPtInterp(&instance->executable_elf_file_) == nullptr);
+  const char* pt_interp = FindPtInterp(&instance->executable_elf_file_);
+  bool is_static_executable = (pt_interp == nullptr);
+  bool is_linux_pt_interp = (!is_static_executable && IsLinuxDynamicInterpreter(pt_interp));
 
-  if (TinyLoader::LoadFromFile(vdso_path,
-                               kLibraryAlignment,
-                               &MmapForGuest,
-                               &MunmapForGuest,
-                               &instance->vdso_elf_file_,
-                               error_msg)) {
-    if (!InitializeVdso(instance->vdso_elf_file_, error_msg)) {
-      return nullptr;
-    }
-  } else {
-    if (!is_static_executable) {
-      return nullptr;
+  std::string default_vdso_storage;
+  const char* effective_vdso_path = vdso_path;
+  if ((effective_vdso_path == nullptr || effective_vdso_path[0] == '\0') && !is_linux_pt_interp) {
+    default_vdso_storage = GetVdsoPath();
+    effective_vdso_path = default_vdso_storage.c_str();
+  }
+
+  if (effective_vdso_path != nullptr && effective_vdso_path[0] != '\0') {
+    if (TinyLoader::LoadFromFile(effective_vdso_path,
+                                 kLibraryAlignment,
+                                 &MmapForGuest,
+                                 &MunmapForGuest,
+                                 &instance->vdso_elf_file_,
+                                 error_msg)) {
+      if (!InitializeVdso(instance->vdso_elf_file_, error_msg)) {
+        return nullptr;
+      }
+    } else {
+      if (!is_static_executable && !is_linux_pt_interp) {
+        return nullptr;
+      }
+      error_msg->clear();
     }
   }
 
@@ -479,7 +553,21 @@ GuestLoader* GuestLoader::CreateInstance(const char* main_executable_path,
       }
     }
   } else {
-    if (!TinyLoader::LoadFromFile(loader_path,
+    std::string resolved_loader_storage;
+    const char* effective_loader_path = loader_path;
+    if (effective_loader_path == nullptr || effective_loader_path[0] == '\0') {
+      if (is_linux_pt_interp) {
+        resolved_loader_storage = ResolveLinuxPtInterpPath(pt_interp);
+      } else {
+        resolved_loader_storage = GetPtInterpPath();
+      }
+      effective_loader_path = resolved_loader_storage.c_str();
+    }
+
+    TRACE("GuestLoader: loading PT_INTERP=\"%s\" from \"%s\" (linux=%d)",
+          pt_interp, effective_loader_path, is_linux_pt_interp ? 1 : 0);
+
+    if (!TinyLoader::LoadFromFile(effective_loader_path,
                                   kLibraryAlignment,
                                   &MmapForGuest,
                                   &MunmapForGuest,
@@ -487,20 +575,28 @@ GuestLoader* GuestLoader::CreateInstance(const char* main_executable_path,
                                   error_msg)) {
       return nullptr;
     }
-    // region digitalis
+
+    if (is_linux_pt_interp) {
+      // Standard Linux dynamic linker (e.g. glibc ld-linux-aarch64.so.1) does
+      // not export Android native_bridge_* symbols; run directly from its
+      // entry point with standard Linux auxv.
+      InitializeLinkerCallbacksToStubs(&instance->linker_callbacks_);
+    } else {
+      // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    // Prevent __dl___strlen_aarch64(NULL) inside the linker's GetDefaultTag
-    // by seeding the linker's private __progname with the executable path.
-    // SetMainExecutableRealPath above forever-allocates the string, so the
-    // pointer we install here is safe for the full process lifetime.
-    PatchLinkerProgname(loader_path, instance->linker_elf_file_,
-                        GetMainExecutableRealPath());
+      // Prevent __dl___strlen_aarch64(NULL) inside the linker's GetDefaultTag
+      // by seeding the linker's private __progname with the executable path.
+      // SetMainExecutableRealPath above forever-allocates the string, so the
+      // pointer we install here is safe for the full process lifetime.
+      PatchLinkerProgname(effective_loader_path, instance->linker_elf_file_,
+                          GetMainExecutableRealPath());
 #endif
-    // endregion
-    if (!InitializeLinker(&instance->linker_callbacks_, instance->linker_elf_file_, error_msg)) {
-      return nullptr;
+      // endregion
+      if (!InitializeLinker(&instance->linker_callbacks_, instance->linker_elf_file_, error_msg)) {
+        return nullptr;
+      }
+      InitLinkerDebug(instance->linker_elf_file_);
     }
-    InitLinkerDebug(instance->linker_elf_file_);
   }
 
   g_guest_loader_instance = instance.release();
@@ -573,10 +669,7 @@ void GuestLoader::StartExecutable(const char* main_executable_path,
                                   const char* argv[],
                                   char* envp[],
                                   std::string* error_msg) {
-  GuestLoader* instance = CreateInstance(main_executable_path,
-                                         vdso_path ? vdso_path : GetVdsoPath().c_str(),
-                                         loader_path ? loader_path : GetPtInterpPath().c_str(),
-                                         error_msg);
+  GuestLoader* instance = CreateInstance(main_executable_path, vdso_path, loader_path, error_msg);
   if (instance) {
     instance->StartGuestExecutable(argc, argv, envp);
   }

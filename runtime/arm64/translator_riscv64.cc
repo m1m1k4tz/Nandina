@@ -27,6 +27,7 @@
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime/disk_translation_cache.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/recovery_code.h"
@@ -86,11 +87,22 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   MachineCode machine_code;
   LiteTranslateParams params;
   params.enable_reg_mapping = !IsConfigFlagSet(kDisableRegMap);
-  auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
-  if (!success || stop_pc <= pc) {
-    cache->SetTranslatedAndUnlock(
-        pc, entry, first_insn_size, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
-    return;
+
+  DiskTranslationCache* disk_cache = DiskTranslationCache::GetInstance();
+  uint32_t guest_size = 0;
+  const bool loaded_from_disk =
+      disk_cache->TryLoad(pc, params.enable_reg_mapping, params.allow_dispatch, &machine_code,
+                          &guest_size);
+  if (!loaded_from_disk) {
+    auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
+    if (!success || stop_pc <= pc) {
+      cache->SetTranslatedAndUnlock(
+          pc, entry, first_insn_size, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+      return;
+    }
+    guest_size = static_cast<uint32_t>(stop_pc - pc);
+    disk_cache->Store(pc, guest_size, params.enable_reg_mapping, params.allow_dispatch,
+                      machine_code);
   }
 
   HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
@@ -103,7 +115,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   cache->SetTranslatedAndUnlock(
       pc,
       entry,
-      static_cast<uint32_t>(stop_pc - pc),
+      guest_size,
       GuestCodeEntry::Kind::kLiteTranslated,
       HostCodePiece{host_code, machine_code.install_size()});
 }

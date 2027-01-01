@@ -53,6 +53,15 @@ std::string FormatGuestCpuinfo(int num_cpus);
 #endif
 // endregion digitalis
 
+// region nandina
+// If NANDINA_SYSROOT is set and `path` references a Linux dynamic-loader or
+// system library path (/etc/ld.so.cache, /etc/ld.so.preload,
+// /lib/ld-linux-aarch64.so.1, /lib/aarch64-linux-gnu/*, /usr/lib/aarch64-linux-gnu/*,
+// /lib/*, /lib64/*, /usr/lib/*), resolves it under NANDINA_SYSROOT and writes
+// the host path into `*redirected`.
+bool TryRedirectNandinaSysrootPath(const char* path, std::string* redirected);
+// endregion
+
 }  // namespace berberis
 
 #endif  // BERBERIS_KERNEL_API_OPEN_EMULATION_H_

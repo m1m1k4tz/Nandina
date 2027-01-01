@@ -21,10 +21,17 @@
 
 #include "berberis/base/checks.h"
 
+#if defined(__riscv) && (__riscv_xlen == 64)
+#include "berberis/runtime/disk_translation_cache.h"
+#endif
+
 namespace berberis {
 
 // Invalidate regions overlapping with the range. Could be pretty slow.
 void InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+#if defined(__riscv) && (__riscv_xlen == 64)
+  DiskTranslationCache::GetInstance()->InvalidateGuestRange(start, end);
+#endif
   TranslationCache* cache = TranslationCache::GetInstance();
   // Only flush the guest code cache if an already-translated region was
   // actually invalidated. FlushGuestCodeCache forces EVERY guest thread to the

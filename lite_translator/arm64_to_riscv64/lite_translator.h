@@ -65,6 +65,7 @@ class LiteTranslator {
   bool is_region_end_reached() const { return is_region_end_reached_; }
   bool success() const { return success_; }
   GuestAddr GetInsnAddr() const { return pc_; }
+  uint32_t extra_consumed_bytes() const { return extra_consumed_bytes_; }
 
   // Conservative stop condition ensuring all B-type branches to deferred
   // fallbacks / recovery stubs remain well within RV64's +/-4KB B-type range.
@@ -283,6 +284,14 @@ class LiteTranslator {
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
   };
 
+  struct LiteralSlot {
+    Asm::Label* label;
+    uint64_t initial_value;
+    DiskRelocKind kind;
+    uint32_t symbol_or_aux;
+    int64_t addend;
+  };
+
   // Emit inline Tier-0 C++ interpreter call for current instruction (`pc_`).
   // Flushes all cached GPRs, syncs `cpu.insn_addr` and `residence`, invokes
   // `berberis_InterpretSingleInsn(ThreadState*)`, restores `kTpidrReg` & residence.
@@ -298,6 +307,22 @@ class LiteTranslator {
   // If it faults, the recovery stub flushes dirty GPRs and re-enters the interpreter
   // at `pc_` so precise guest fault state / signal delivery is preserved.
   Asm::Label* MakeRecoveryLabel();
+
+  // Relocatable 64-bit constant pool emitters for persistent on-disk JIT cache.
+  void EmitLoadHostSymbol(Register dst, DiskRelocSymbol sym);
+  void EmitLoadGuestAddr(Register dst, GuestAddr addr);
+  void EmitLoadGuestPageAddr(Register dst, uint32_t pc_offset, int64_t page_offset);
+  void EmitLoadTranslationCacheSlot(Register dst, GuestAddr target_pc);
+  void EmitCheckSignalsReloc();
+  void EmitDirectDispatchReloc(GuestAddr target_pc, bool check_pending_signals);
+  void EmitIndirectDispatchReloc(Register target);
+  void EmitExitGeneratedCodeReloc(Register target);
+  void EmitLiteralPool();
+
+  // Compiled C++ crypto intrinsic thunk callers (zero InterpretInsn bailouts).
+  void EmitCryptoThunk2(DiskRelocSymbol sym, uint8_t rd, uint8_t rn);
+  void EmitCryptoThunk3(DiskRelocSymbol sym, uint8_t rd, uint8_t rn, uint8_t rm);
+  void EmitCryptoThunkPmull(DiskRelocSymbol sym, uint8_t rd, uint8_t rn, uint8_t rm, bool q);
 
   // Shared helpers across scalar & FP/NEON translation units.
   void ExitRegion(GuestAddr target_pc, bool check_pending_signals = true);
@@ -323,11 +348,13 @@ class LiteTranslator {
                                 static_cast<size_t>(vreg) * sizeof(__uint128_t));
   }
 
+  MachineCode* machine_code_;
   Asm as_;
   Rv64RegisterCache reg_cache_;
   GuestAddr start_pc_;
   GuestAddr pc_;
   LiteTranslateParams params_;
+  uint32_t extra_consumed_bytes_ = 0;
   bool flags_live_ = true;
   bool is_region_end_reached_ = false;
   bool success_ = true;
@@ -335,6 +362,7 @@ class LiteTranslator {
   size_t estimated_epilogue_bytes_ = 256;
   std::vector<DeferredFallback> deferred_fallbacks_;
   std::vector<RecoveryStub> recovery_stubs_;
+  std::vector<LiteralSlot> literal_slots_;
 };
 
 }  // namespace berberis

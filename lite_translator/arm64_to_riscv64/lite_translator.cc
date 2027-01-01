@@ -26,27 +26,81 @@
 #endif
 
 #include "berberis/base/checks.h"
+#include "berberis/base/config.h"
 #include "berberis/code_gen_lib/code_gen_lib.h"
 #include "berberis/guest_state/guest_state_arch.h"
+#include "berberis/intrinsics/crypto_intrinsics.h"
 #include "berberis/runtime_primitives/runtime_library.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 
 extern "C" void berberis_InterpretSingleInsn(berberis::ThreadState* state);
+
+extern "C" void berberis_InvalidateGuestCacheLine(berberis::GuestAddr addr) {
+  constexpr berberis::GuestAddr kCacheLine = 64;
+  berberis::GuestAddr line = addr & ~(kCacheLine - 1);
+  berberis::GuestAddr end = (line <= std::numeric_limits<berberis::GuestAddr>::max() - kCacheLine)
+                                ? (line + kCacheLine)
+                                : std::numeric_limits<berberis::GuestAddr>::max();
+  berberis::InvalidateGuestRange(line, end);
+}
+
+extern "C" void berberis_InvalidateAllGuestCode() {
+  berberis::InvalidateGuestRange(0, std::numeric_limits<berberis::GuestAddr>::max());
+}
 
 namespace berberis {
 
 namespace {
 
-void InvalidateGuestCacheLine(GuestAddr addr) {
-  constexpr GuestAddr kCacheLine = 64;
-  GuestAddr line = addr & ~(kCacheLine - 1);
-  GuestAddr end = (line <= std::numeric_limits<GuestAddr>::max() - kCacheLine)
-                      ? (line + kCacheLine)
-                      : std::numeric_limits<GuestAddr>::max();
-  InvalidateGuestRange(line, end);
-}
-
-void InvalidateAllGuestCode() {
-  InvalidateGuestRange(0, std::numeric_limits<GuestAddr>::max());
+uint64_t ResolveHostSymbolAddr(DiskRelocSymbol sym) {
+  switch (sym) {
+    case DiskRelocSymbol::kEntryExitGeneratedCode:
+      return static_cast<uint64_t>(kEntryExitGeneratedCode);
+    case DiskRelocSymbol::kTranslationCacheMainTablePtr:
+      return reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->main_table_ptr());
+    case DiskRelocSymbol::kInterpretSingleInsn:
+      return reinterpret_cast<uint64_t>(&berberis_InterpretSingleInsn);
+    case DiskRelocSymbol::kInvalidateGuestCacheLine:
+      return reinterpret_cast<uint64_t>(&berberis_InvalidateGuestCacheLine);
+    case DiskRelocSymbol::kInvalidateAllGuestCode:
+      return reinterpret_cast<uint64_t>(&berberis_InvalidateAllGuestCode);
+    case DiskRelocSymbol::kCryptoAese:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoAese);
+    case DiskRelocSymbol::kCryptoAesd:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoAesd);
+    case DiskRelocSymbol::kCryptoAesmc:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoAesmc);
+    case DiskRelocSymbol::kCryptoAesimc:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoAesimc);
+    case DiskRelocSymbol::kCryptoPmull8:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoPmull8);
+    case DiskRelocSymbol::kCryptoPmull64:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoPmull64);
+    case DiskRelocSymbol::kCryptoSha256H:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha256H);
+    case DiskRelocSymbol::kCryptoSha256H2:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha256H2);
+    case DiskRelocSymbol::kCryptoSha256Su0:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha256Su0);
+    case DiskRelocSymbol::kCryptoSha256Su1:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha256Su1);
+    case DiskRelocSymbol::kCryptoSha1C:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha1C);
+    case DiskRelocSymbol::kCryptoSha1P:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha1P);
+    case DiskRelocSymbol::kCryptoSha1M:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha1M);
+    case DiskRelocSymbol::kCryptoSha1Su0:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha1Su0);
+    case DiskRelocSymbol::kCryptoSha1H:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha1H);
+    case DiskRelocSymbol::kCryptoSha1Su1:
+      return reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha1Su1);
+    case DiskRelocSymbol::kNone:
+      break;
+  }
+  CHECK(false);
+  return 0;
 }
 
 }  // namespace
@@ -80,7 +134,8 @@ bool LiteTranslator::HostSupportsRvv128() {
 LiteTranslator::LiteTranslator(MachineCode* machine_code,
                                GuestAddr start_pc,
                                LiteTranslateParams params)
-    : as_(machine_code),
+    : machine_code_(machine_code),
+      as_(machine_code),
       reg_cache_(&as_, params.enable_reg_mapping),
       start_pc_(start_pc),
       pc_(start_pc),
@@ -90,16 +145,22 @@ LiteTranslator::LiteTranslator(MachineCode* machine_code,
 void LiteTranslator::StartRegion(GuestAddr start_pc) {
   start_pc_ = start_pc;
   pc_ = start_pc;
+  extra_consumed_bytes_ = 0;
   is_region_end_reached_ = false;
   success_ = true;
   estimated_epilogue_bytes_ = 256;
   deferred_fallbacks_.clear();
   recovery_stubs_.clear();
+  literal_slots_.clear();
   reg_cache_.ResetTemps();
   reg_cache_.InvalidateAll();
 
+  const bool has_self_profiling =
+      params_.enable_self_profiling && params_.counter_location != nullptr;
+  machine_code_->set_disk_cacheable(!has_self_profiling);
+
   // Optional hotness counter decrement at region entry.
-  if (params_.enable_self_profiling && params_.counter_location != nullptr) {
+  if (has_self_profiling) {
     auto* cont = as_.MakeLabel();
     as_.Li(as_.t0, reinterpret_cast<uint64_t>(params_.counter_location));
     as_.Lwu(as_.t1, {.base = as_.t0, .disp = 0});
@@ -117,6 +178,7 @@ void LiteTranslator::StartRegion(GuestAddr start_pc) {
 void LiteTranslator::StartInstruction(GuestAddr pc, bool flags_live) {
   pc_ = pc;
   flags_live_ = flags_live;
+  extra_consumed_bytes_ = 0;
   reg_cache_.ResetTemps();
 }
 
@@ -143,14 +205,182 @@ void LiteTranslator::FinishRegion(GuestAddr next_pc) {
     ExitRegion(next_pc, /*check_pending_signals=*/true);
   }
   EmitDeferredStubs();
+  EmitLiteralPool();
   as_.Finalize();
+}
+
+void LiteTranslator::EmitLoadHostSymbol(Register dst, DiskRelocSymbol sym) {
+  auto* label = as_.MakeLabel();
+  uint64_t addr = ResolveHostSymbolAddr(sym);
+  literal_slots_.push_back(LiteralSlot{
+      label,
+      addr,
+      DiskRelocKind::kHostSymbol,
+      static_cast<uint32_t>(sym),
+      0,
+  });
+  as_.Ld(dst, *label);
+}
+
+void LiteTranslator::EmitLoadGuestAddr(Register dst, GuestAddr addr) {
+  auto* label = as_.MakeLabel();
+  int64_t addend = static_cast<int64_t>(addr - start_pc_);
+  literal_slots_.push_back(LiteralSlot{
+      label,
+      static_cast<uint64_t>(addr),
+      DiskRelocKind::kGuestAddr,
+      0,
+      addend,
+  });
+  as_.Ld(dst, *label);
+}
+
+void LiteTranslator::EmitLoadGuestPageAddr(Register dst, uint32_t pc_offset, int64_t page_offset) {
+  auto* label = as_.MakeLabel();
+  uint64_t page_base = (static_cast<uint64_t>(start_pc_ + pc_offset)) & ~uint64_t{0xfff};
+  uint64_t addr = page_base + static_cast<uint64_t>(page_offset);
+  literal_slots_.push_back(LiteralSlot{
+      label,
+      addr,
+      DiskRelocKind::kGuestPageAddr,
+      pc_offset,
+      page_offset,
+  });
+  as_.Ld(dst, *label);
+}
+
+void LiteTranslator::EmitLoadTranslationCacheSlot(Register dst, GuestAddr target_pc) {
+  CHECK_EQ(target_pc & GuestAddr{0xffff'0000'0000'0000U}, 0);
+  auto* label = as_.MakeLabel();
+  uint64_t slot_ptr =
+      reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(target_pc));
+  int64_t addend = static_cast<int64_t>(target_pc - start_pc_);
+  literal_slots_.push_back(LiteralSlot{
+      label,
+      slot_ptr,
+      DiskRelocKind::kTranslationCacheSlot,
+      0,
+      addend,
+  });
+  as_.Ld(dst, *label);
+}
+
+void LiteTranslator::EmitCheckSignalsReloc() {
+  auto* skip = as_.MakeLabel();
+  as_.Lbu(as_.t1,
+          {.base = Rv64RegisterCache::kStateReg,
+           .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))});
+  as_.Beqz(as_.t1, *skip);
+  EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+  as_.Jr(as_.t1);
+  as_.Bind(skip);
+}
+
+void LiteTranslator::EmitDirectDispatchReloc(GuestAddr target_pc, bool check_pending_signals) {
+  EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, target_pc);
+
+  if (!config::kLinkJumpsBetweenRegions) {
+    EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+    as_.Jr(as_.t1);
+    return;
+  }
+
+  if (check_pending_signals) {
+    EmitCheckSignalsReloc();
+  }
+
+  EmitLoadTranslationCacheSlot(as_.t1, target_pc);
+  as_.Ld(as_.t1, {.base = as_.t1, .disp = 0});
+  as_.Jr(as_.t1);
+}
+
+void LiteTranslator::EmitIndirectDispatchReloc(Register target) {
+  if (target != Rv64RegisterCache::kInsnAddrReg) {
+    as_.Mv(Rv64RegisterCache::kInsnAddrReg, target);
+  }
+
+  if (!config::kLinkJumpsBetweenRegions) {
+    EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+    as_.Jr(as_.t1);
+    return;
+  }
+
+  EmitCheckSignalsReloc();
+
+  as_.Lui(as_.t1, 0x100'0000);
+  as_.Addi(as_.t1, as_.t1, -1);
+  as_.Srli(as_.t2, Rv64RegisterCache::kInsnAddrReg, 24);
+  as_.And(as_.t2, as_.t2, as_.t1);
+  EmitLoadHostSymbol(as_.t3, DiskRelocSymbol::kTranslationCacheMainTablePtr);
+  as_.Sh3add(as_.t2, as_.t2, as_.t3);
+  as_.Ld(as_.t2, {.base = as_.t2, .disp = 0});
+
+  as_.And(as_.t1, as_.t1, Rv64RegisterCache::kInsnAddrReg);
+  as_.Sh3add(as_.t1, as_.t1, as_.t2);
+  as_.Ld(as_.t1, {.base = as_.t1, .disp = 0});
+  as_.Jr(as_.t1);
+}
+
+void LiteTranslator::EmitExitGeneratedCodeReloc(Register target) {
+  if (target != Rv64RegisterCache::kInsnAddrReg) {
+    as_.Mv(Rv64RegisterCache::kInsnAddrReg, target);
+  }
+  EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+  as_.Jr(as_.t1);
+}
+
+void LiteTranslator::EmitLiteralPool() {
+  if (literal_slots_.empty()) {
+    return;
+  }
+  // Align tail literal pool to 8 bytes for clean aligned 64-bit loads.
+  if ((as_.pc() & 4u) != 0) {
+    as_.Nop();
+  }
+  for (const auto& slot : literal_slots_) {
+    as_.Bind(slot.label);
+    uint32_t slot_offset = as_.pc();
+    as_.Emit64(static_cast<int64_t>(slot.initial_value));
+    machine_code_->AddDiskRelocation(slot_offset, slot.kind, slot.symbol_or_aux, slot.addend);
+  }
+}
+
+void LiteTranslator::EmitCryptoThunk2(DiskRelocSymbol sym, uint8_t rd, uint8_t rn) {
+  reg_cache_.FlushAll();
+  as_.Addi(as_.a0, Rv64RegisterCache::kStateReg, SimdRegOffset(rd));
+  as_.Addi(as_.a1, Rv64RegisterCache::kStateReg, SimdRegOffset(rn));
+  EmitLoadHostSymbol(as_.t0, sym);
+  as_.Jalr(as_.t0);
+}
+
+void LiteTranslator::EmitCryptoThunk3(DiskRelocSymbol sym, uint8_t rd, uint8_t rn, uint8_t rm) {
+  reg_cache_.FlushAll();
+  as_.Addi(as_.a0, Rv64RegisterCache::kStateReg, SimdRegOffset(rd));
+  as_.Addi(as_.a1, Rv64RegisterCache::kStateReg, SimdRegOffset(rn));
+  as_.Addi(as_.a2, Rv64RegisterCache::kStateReg, SimdRegOffset(rm));
+  EmitLoadHostSymbol(as_.t0, sym);
+  as_.Jalr(as_.t0);
+}
+
+void LiteTranslator::EmitCryptoThunkPmull(DiskRelocSymbol sym,
+                                          uint8_t rd,
+                                          uint8_t rn,
+                                          uint8_t rm,
+                                          bool q) {
+  reg_cache_.FlushAll();
+  as_.Addi(as_.a0, Rv64RegisterCache::kStateReg, SimdRegOffset(rd));
+  as_.Addi(as_.a1, Rv64RegisterCache::kStateReg, SimdRegOffset(rn));
+  as_.Addi(as_.a2, Rv64RegisterCache::kStateReg, SimdRegOffset(rm));
+  as_.Li(as_.a3, static_cast<int64_t>(q ? 1 : 0));
+  EmitLoadHostSymbol(as_.t0, sym);
+  as_.Jalr(as_.t0);
 }
 
 void LiteTranslator::EmitDeferredStubs() {
   for (const auto& fb : deferred_fallbacks_) {
     as_.Bind(fb.slow_label);
     reg_cache_.EmitFlushEntries(fb.mapped_entries);
-    as_.Li(as_.t0, fb.insn_pc);
+    EmitLoadGuestAddr(as_.t0, fb.insn_pc);
     as_.Sd(as_.t0,
            {.base = Rv64RegisterCache::kStateReg,
             .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))});
@@ -160,7 +390,7 @@ void LiteTranslator::EmitDeferredStubs() {
             .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
 
     as_.Mv(as_.a0, Rv64RegisterCache::kStateReg);
-    as_.Li(as_.t0, reinterpret_cast<uint64_t>(&berberis_InterpretSingleInsn));
+    EmitLoadHostSymbol(as_.t0, DiskRelocSymbol::kInterpretSingleInsn);
     as_.Jalr(as_.t0);
 
     as_.Ld(Rv64RegisterCache::kTpidrReg,
@@ -177,8 +407,8 @@ void LiteTranslator::EmitDeferredStubs() {
   for (const auto& rec : recovery_stubs_) {
     as_.Bind(rec.label);
     reg_cache_.EmitFlushEntries(rec.mapped_entries);
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, rec.insn_pc);
-    as_.Li(as_.t1, reinterpret_cast<uint64_t>(kEntryExitGeneratedCode));
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, rec.insn_pc);
+    EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
     as_.Jr(as_.t1);
   }
 }
@@ -186,7 +416,7 @@ void LiteTranslator::EmitDeferredStubs() {
 void LiteTranslator::EmitInterpreterFallback(bool ends_region) {
   reg_cache_.FlushAll();
 
-  as_.Li(as_.t0, pc_);
+  EmitLoadGuestAddr(as_.t0, pc_);
   as_.Sd(as_.t0,
          {.base = Rv64RegisterCache::kStateReg,
           .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))});
@@ -196,7 +426,7 @@ void LiteTranslator::EmitInterpreterFallback(bool ends_region) {
           .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
 
   as_.Mv(as_.a0, Rv64RegisterCache::kStateReg);
-  as_.Li(as_.t0, reinterpret_cast<uint64_t>(&berberis_InterpretSingleInsn));
+  EmitLoadHostSymbol(as_.t0, DiskRelocSymbol::kInterpretSingleInsn);
   as_.Jalr(as_.t0);
 
   as_.Ld(Rv64RegisterCache::kTpidrReg,
@@ -235,10 +465,10 @@ LiteTranslator::Asm::Label* LiteTranslator::MakeRecoveryLabel() {
 void LiteTranslator::ExitRegion(GuestAddr target_pc, bool check_pending_signals) {
   reg_cache_.FlushAll();
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, target_pc, check_pending_signals);
+    EmitDirectDispatchReloc(target_pc, check_pending_signals);
   } else {
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, target_pc);
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, target_pc);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
   is_region_end_reached_ = true;
 }
@@ -249,9 +479,9 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
   }
   reg_cache_.FlushAll();
   if (params_.allow_dispatch) {
-    EmitIndirectDispatch(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitIndirectDispatchReloc(Rv64RegisterCache::kInsnAddrReg);
   } else {
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
   is_region_end_reached_ = true;
 }
@@ -338,18 +568,18 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
     as_.Bnez(cond_val, *taken_label);
   }
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, fallthrough_pc, /*check_pending_signals=*/false);
+    EmitDirectDispatchReloc(fallthrough_pc, /*check_pending_signals=*/false);
   } else {
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, fallthrough_pc);
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, fallthrough_pc);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
 
   as_.Bind(taken_label);
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, taken_pc, /*check_pending_signals=*/offset <= 0);
+    EmitDirectDispatchReloc(taken_pc, /*check_pending_signals=*/offset <= 0);
   } else {
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, taken_pc);
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
   is_region_end_reached_ = true;
 }
@@ -380,18 +610,18 @@ void LiteTranslator::CompareAndBranch(bool is_nonzero,
   }
 
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, fallthrough_pc, /*check_pending_signals=*/false);
+    EmitDirectDispatchReloc(fallthrough_pc, /*check_pending_signals=*/false);
   } else {
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, fallthrough_pc);
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, fallthrough_pc);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
 
   as_.Bind(taken_label);
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, taken_pc, /*check_pending_signals=*/offset <= 0);
+    EmitDirectDispatchReloc(taken_pc, /*check_pending_signals=*/offset <= 0);
   } else {
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, taken_pc);
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
   is_region_end_reached_ = true;
 }
@@ -416,18 +646,18 @@ void LiteTranslator::TestAndBranch(bool is_nonzero, Register src, uint8_t bit, i
   }
 
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, fallthrough_pc, /*check_pending_signals=*/false);
+    EmitDirectDispatchReloc(fallthrough_pc, /*check_pending_signals=*/false);
   } else {
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, fallthrough_pc);
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, fallthrough_pc);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
 
   as_.Bind(taken_label);
   if (params_.allow_dispatch) {
-    EmitDirectDispatch(&as_, taken_pc, /*check_pending_signals=*/offset <= 0);
+    EmitDirectDispatchReloc(taken_pc, /*check_pending_signals=*/offset <= 0);
   } else {
-    as_.Li(Rv64RegisterCache::kInsnAddrReg, taken_pc);
-    EmitExitGeneratedCode(&as_, Rv64RegisterCache::kInsnAddrReg);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+    EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
   }
   is_region_end_reached_ = true;
 }
@@ -472,10 +702,6 @@ LiteTranslator::Register LiteTranslator::Mrs(SystemReg sysreg) {
   }
   // Delegate FPCR, FPSR, CTR_EL0, DCZID_EL0, MIDR_EL1, RNDR, CNTVCT_EL0 to interpreter.
   EmitInterpreterFallback(/*ends_region=*/false);
-  // Interpreter already wrote the destination register directly; return a dummy
-  // temp? Wait: SemanticsPlayer calls SetRegOrIgnore(args.dst, result)!
-  // Reloading args.dst isn't known here, so we instead extract dst from the
-  // ARM64 MRS encoding at pc_ (bits [4:0])!
   uint32_t insn = 0;
   std::memcpy(&insn, ToHostAddr<const void>(pc_), sizeof(insn));
   uint8_t rd = static_cast<uint8_t>(insn & 0x1fu);
@@ -522,10 +748,10 @@ void LiteTranslator::DataMemoryBarrier() {
 }
 
 void LiteTranslator::InstructionSynchronizationBarrier() {
-  // Exit the translated region via unchained dispatch (EmitIndirectDispatch) so
+  // Exit the translated region via unchained dispatch (EmitIndirectDispatchReloc) so
   // subsequent fetches always re-probe TranslationCache and never remain inside
   // a pre-invalidated trace after self-modifying code.
-  as_.Li(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
+  EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
   ExitRegionIndirect(Rv64RegisterCache::kInsnAddrReg);
 }
 
@@ -538,7 +764,7 @@ void LiteTranslator::IcIvau(uint8_t rt) {
   as_.Mv(Rv64RegisterCache::kScratchReg, addr);
   reg_cache_.FlushAll();
 
-  as_.Li(as_.t0, pc_);
+  EmitLoadGuestAddr(as_.t0, pc_);
   as_.Sd(as_.t0,
          {.base = Rv64RegisterCache::kStateReg,
           .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))});
@@ -548,7 +774,7 @@ void LiteTranslator::IcIvau(uint8_t rt) {
           .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
 
   as_.Mv(as_.a0, Rv64RegisterCache::kScratchReg);
-  as_.Li(as_.t0, reinterpret_cast<uint64_t>(&InvalidateGuestCacheLine));
+  EmitLoadHostSymbol(as_.t0, DiskRelocSymbol::kInvalidateGuestCacheLine);
   as_.Jalr(as_.t0);
 
   as_.Ld(Rv64RegisterCache::kTpidrReg,
@@ -559,14 +785,14 @@ void LiteTranslator::IcIvau(uint8_t rt) {
          {.base = Rv64RegisterCache::kStateReg,
           .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
 
-  as_.Li(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
+  EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
   ExitRegionIndirect(Rv64RegisterCache::kInsnAddrReg);
 }
 
 void LiteTranslator::IcIallu() {
   reg_cache_.FlushAll();
 
-  as_.Li(as_.t0, pc_);
+  EmitLoadGuestAddr(as_.t0, pc_);
   as_.Sd(as_.t0,
          {.base = Rv64RegisterCache::kStateReg,
           .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))});
@@ -575,7 +801,7 @@ void LiteTranslator::IcIallu() {
          {.base = Rv64RegisterCache::kStateReg,
           .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
 
-  as_.Li(as_.t0, reinterpret_cast<uint64_t>(&InvalidateAllGuestCode));
+  EmitLoadHostSymbol(as_.t0, DiskRelocSymbol::kInvalidateAllGuestCode);
   as_.Jalr(as_.t0);
 
   as_.Ld(Rv64RegisterCache::kTpidrReg,
@@ -586,7 +812,7 @@ void LiteTranslator::IcIallu() {
          {.base = Rv64RegisterCache::kStateReg,
           .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
 
-  as_.Li(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
+  EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, pc_ + 4);
   ExitRegionIndirect(Rv64RegisterCache::kInsnAddrReg);
 }
 
@@ -594,7 +820,7 @@ void LiteTranslator::Undefined() {
   EmitInterpreterFallback(/*ends_region=*/true);
 }
 
-// Rare / extension fallbacks (MTE, FCMA, BF16, DotProd, I8MM, Crypto).
+// Rare / extension fallbacks (MTE, FCMA, BF16, DotProd, I8MM, SHA3/SHA512/SM3/SM4).
 void LiteTranslator::MteDataProc(const Decoder::MteDataProcArgs&) {
   EmitInterpreterFallback(/*ends_region=*/false);
 }
@@ -647,15 +873,6 @@ void LiteTranslator::Sm3partw1(uint8_t, uint8_t, uint8_t) {
   EmitInterpreterFallback(/*ends_region=*/false);
 }
 void LiteTranslator::Sm3partw2(uint8_t, uint8_t, uint8_t) {
-  EmitInterpreterFallback(/*ends_region=*/false);
-}
-void LiteTranslator::CryptoAes(uint8_t, uint8_t, uint8_t) {
-  EmitInterpreterFallback(/*ends_region=*/false);
-}
-void LiteTranslator::CryptoSha3Reg(uint8_t, uint8_t, uint8_t, uint8_t) {
-  EmitInterpreterFallback(/*ends_region=*/false);
-}
-void LiteTranslator::CryptoSha2Reg(uint8_t, uint8_t, uint8_t) {
   EmitInterpreterFallback(/*ends_region=*/false);
 }
 
