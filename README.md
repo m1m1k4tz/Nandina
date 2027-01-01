@@ -88,7 +88,7 @@ cmake --build build-riscv64 --target \
   nandina_program_runner_arm64 \
   nandina_host_tests \
   nandina_test_guest_jni \
-  raymarcher_arm64
+  raymarcher_arm64_target
 ```
 
 This produces:
@@ -136,6 +136,14 @@ for cfg in "NANDINA_MODE=interpreter" "NANDINA_MODE=lite NANDINA_RVV=1" "NANDINA
     ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/raymarcher_arm64 --checksum
 done
 ```
+
+Measured on `qemu-riscv64-static` (`rv64,v=true,vlen=128,zba=true,zbb=true`, `80x48` `nandina_sdf_v1`):
+
+| Mode | FNV-1a Checksum | Elapsed | Speedup vs. Tier-0 |
+|---|---|---|---|
+| **DynaRec + RVV 1.0** (`NANDINA_MODE=lite`, default) | `9a0aec7bcbc53c7d` | **1,829.64 ms** | **12.6×** |
+| **DynaRec Scalar/SWAR** (`NANDINA_DISABLE_RVV=1`) | `9a0aec7bcbc53c7d` | **1,813.55 ms** | **12.7×** |
+| **Tier-0 Interpreter** (`NANDINA_MODE=interpret-only`) | `9a0aec7bcbc53c7d` | **23,056.40 ms** | 1.0× |
 
 ---
 

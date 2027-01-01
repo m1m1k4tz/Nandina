@@ -481,7 +481,7 @@ if(NANDINA_AARCH64_CXX)
       ${CMAKE_CURRENT_SOURCE_DIR}/examples/raymarcher_arm64.cc
     COMMENT "Cross-compiling official ARM64 CLI raymarcher benchmark (raymarcher_arm64)"
   )
-  add_custom_target(raymarcher_arm64 ALL DEPENDS ${NANDINA_RAYMARCHER_ARM64})
+  add_custom_target(raymarcher_arm64_target ALL DEPENDS ${NANDINA_RAYMARCHER_ARM64})
 else()
   message(STATUS "aarch64-linux-gnu-g++ not found; skipping raymarcher_arm64 benchmark target")
 endif()
