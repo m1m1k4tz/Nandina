@@ -48,6 +48,16 @@ cc_library_shared {
                 "-Wl,--wrap=free",
             ],
         },
+        // region nandina
+        riscv64: {
+            srcs: [
+                "free_quarantine.cc",
+            ],
+            ldflags: [
+                "-Wl,--wrap=free",
+            ],
+        },
+        // endregion
     },
 }
 // endregion

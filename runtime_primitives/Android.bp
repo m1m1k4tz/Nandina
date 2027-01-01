@@ -89,6 +89,8 @@ cc_defaults {
                 "-mcx16",
             ],
         },
+        // Note: riscv64 intentionally omits -mcx16; memory_region_reservation.cc
+        // uses a lock-backed 128-bit reservation path on RISC-V64 hosts.
     },
     // Targets using these defaults must provide the following guest-specific fields:
     // header_libs: ["libberberis_guest_state_<guest>_headers"],

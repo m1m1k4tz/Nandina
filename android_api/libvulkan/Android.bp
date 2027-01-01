@@ -34,6 +34,16 @@ genrule {
     cmd: "$(location gen_vulkan) --xml $(out) --input $(in) --guest_arch arm64 --host_arch x86_64",
 }
 
+// region nandina
+genrule {
+    name: "libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_riscv64",
+    out: ["vulkan_xml-inl.h"],
+    srcs: [":vulkan_headers_registry"],
+    tools: ["gen_vulkan"],
+    cmd: "$(location gen_vulkan) --xml $(out) --input $(in) --guest_arch arm64 --host_arch riscv64",
+}
+// endregion
+
 soong_config_module_type_import {
     from: "frameworks/libs/binary_translation/Android.bp",
     module_types: ["berberis_cc_defaults"],
@@ -49,6 +59,11 @@ berberis_cc_defaults {
             arm64_to_x86_64: {
                 generated_headers: ["libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_x86_64"],
             },
+            // region nandina
+            arm64_to_riscv64: {
+                generated_headers: ["libberberis_android_api_libvulkan_vulkan_xml_headers_arm64_to_riscv64"],
+            },
+            // endregion
         },
     },
 }

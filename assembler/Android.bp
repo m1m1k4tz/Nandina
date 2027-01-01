@@ -246,7 +246,17 @@ cc_test_library {
         "immediates_test.cc",
         "machine_code_test.cc",
     ],
-    generated_sources: ["libberberis_assembler_test_gen_sources"],
+    arch: {
+        x86: {
+            generated_sources: ["libberberis_assembler_test_gen_sources"],
+        },
+        x86_64: {
+            generated_sources: ["libberberis_assembler_test_gen_sources"],
+        },
+        riscv64: {
+            srcs: ["rv64_assembler_test.cc"],
+        },
+    },
     static_libs: [
         "libberberis_assembler",
         "libberberis_base",

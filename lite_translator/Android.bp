@@ -58,6 +58,11 @@ cc_library_static {
     name: "libberberis_lite_translator_arm64_to_x86_64",
     defaults: ["berberis_defaults_64"],
     host_supported: true,
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
     header_libs: [
         "libberberis_base_headers",
         "libberberis_code_gen_lib_headers",
@@ -77,6 +82,11 @@ cc_library_static {
 cc_test_library {
     name: "libberberis_lite_translator_arm64_to_x86_64_unit_tests",
     defaults: ["berberis_test_library_defaults_64"],
+    arch: {
+        riscv64: {
+            enabled: false,
+        },
+    },
     srcs: [
         "arm64_to_x86_64/differential_fuzz_tests.cc",
         "arm64_to_x86_64/memory_differential_fuzz_tests.cc",
@@ -98,6 +108,62 @@ cc_test_library {
         "libberberis_runtime_primitives_headers",
         "berberis_test_utils_headers",
     ],
+}
+// endregion
+
+// region nandina
+cc_library_static {
+    name: "libberberis_lite_translator_arm64_to_riscv64",
+    defaults: ["berberis_arm64_defaults"],
+    host_supported: true,
+    header_libs: [
+        "libberberis_assembler_headers",
+        "libberberis_base_headers",
+        "libberberis_code_gen_lib_headers",
+        "libberberis_decoder_arm64_headers",
+        "libberberis_guest_state_arm64_headers",
+        "libberberis_interpreter_arm64_headers",
+        "libberberis_intrinsics_arm64_headers",
+        "libberberis_kernel_api_headers",
+        "libberberis_lite_translator_headers",
+        "libberberis_runtime_primitives_headers",
+    ],
+    srcs: [
+        "arm64_to_riscv64/lite_translate_region.cc",
+        "arm64_to_riscv64/lite_translator.cc",
+        "arm64_to_riscv64/lite_translator_scalar.cc",
+        "arm64_to_riscv64/lite_translator_fp_neon.cc",
+    ],
+}
+
+cc_test_library {
+    name: "libberberis_lite_translator_arm64_to_riscv64_unit_tests",
+    defaults: ["berberis_arm64_defaults"],
+    host_supported: true,
+    enabled: false,
+    arch: {
+        riscv64: {
+            enabled: true,
+        },
+    },
+    srcs: [
+        "arm64_to_riscv64/lite_translator_arm64_to_riscv64_lockstep_test.cc",
+    ],
+    header_libs: [
+        "libberberis_assembler_headers",
+        "libberberis_base_headers",
+        "libberberis_decoder_arm64_headers",
+        "libberberis_guest_os_primitives_headers",
+        "libberberis_guest_state_arm64_headers",
+        "libberberis_interpreter_arm64_headers",
+        "libberberis_intrinsics_arm64_headers",
+        "libberberis_lite_translator_headers",
+        "libberberis_runtime_headers",
+        "libberberis_runtime_primitives_headers",
+    ],
+    shared: {
+        enabled: false,
+    },
 }
 // endregion
 

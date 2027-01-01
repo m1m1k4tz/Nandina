@@ -11,3 +11,9 @@ on property:ro.enable.native.bridge.exec=1 && property:ro.dalvik.vm.isa.arm64=x8
     copy /system/etc/binfmt_misc/arm64_exe /proc/sys/fs/binfmt_misc/register
     copy /system/etc/binfmt_misc/arm64_dyn /proc/sys/fs/binfmt_misc/register
 # endregion
+
+# region nandina - ARM64 binfmt_misc registration on RISC-V64 host
+on property:ro.enable.native.bridge.exec=1 && property:ro.dalvik.vm.isa.arm64=riscv64
+    copy /system/etc/binfmt_misc/arm64_exe /proc/sys/fs/binfmt_misc/register
+    copy /system/etc/binfmt_misc/arm64_dyn /proc/sys/fs/binfmt_misc/register
+# endregion

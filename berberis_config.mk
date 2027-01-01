@@ -21,6 +21,10 @@
 #   BERBERIS_PRODUCT_PACKAGES_ARM64_TO_X86_64 - list of main product packages for arm64 to
 #                                               x86_64 translation (Digitalis).
 # endregion
+# region nandina
+#   BERBERIS_PRODUCT_PACKAGES_ARM64_TO_RISCV64 - list of main product packages for arm64 to
+#                                                riscv64 translation (Project Nandina).
+# endregion
 #
 
 include frameworks/libs/native_bridge_support/native_bridge_support.mk
@@ -122,6 +126,119 @@ BERBERIS_DISTRIBUTION_ARTIFACTS_ARM64 := \
     system/lib64/libberberis_proxy_libnativewindow.so \
     system/lib64/libberberis_proxy_libneuralnetworks.so \
     system/lib64/libberberis_proxy_libvulkan.so \
+    system/lib64/libberberis_proxy_libwebviewchromium_plat_support.so \
+    system/lib64/arm64/ld-android.so \
+    system/lib64/arm64/libEGL.so \
+    system/lib64/arm64/libGLESv1_CM.so \
+    system/lib64/arm64/libGLESv2.so \
+    system/lib64/arm64/libGLESv3.so \
+    system/lib64/arm64/libOpenMAXAL.so \
+    system/lib64/arm64/libOpenSLES.so \
+    system/lib64/arm64/libaaudio.so \
+    system/lib64/arm64/libamidi.so \
+    system/lib64/arm64/libandroid.so \
+    system/lib64/arm64/libandroid_runtime.so \
+    system/lib64/arm64/libandroidicu.so \
+    system/lib64/arm64/libbase.so \
+    system/lib64/arm64/libbinder_ndk.so \
+    system/lib64/arm64/libc++.so \
+    system/lib64/arm64/libc.so \
+    system/lib64/arm64/libcamera2ndk.so \
+    system/lib64/arm64/libcompiler_rt.so \
+    system/lib64/arm64/libcrypto.so \
+    system/lib64/arm64/libcutils.so \
+    system/lib64/arm64/libdl.so \
+    system/lib64/arm64/libdl_android.so \
+    system/lib64/arm64/libgui.so \
+    system/lib64/arm64/libicu.so \
+    system/lib64/arm64/libicui18n.so \
+    system/lib64/arm64/libicuuc.so \
+    system/lib64/arm64/libjnigraphics.so \
+    system/lib64/arm64/liblog.so \
+    system/lib64/arm64/libm.so \
+    system/lib64/arm64/libmediandk.so \
+    system/lib64/arm64/libnative_bridge_vdso.so \
+    system/lib64/arm64/libnativehelper.so \
+    system/lib64/arm64/libnativewindow.so \
+    system/lib64/arm64/libneuralnetworks.so \
+    system/lib64/arm64/libsqlite.so \
+    system/lib64/arm64/libssl.so \
+    system/lib64/arm64/libstdc++.so \
+    system/lib64/arm64/libsync.so \
+    system/lib64/arm64/libutils.so \
+    system/lib64/arm64/libvndksupport.so \
+    system/lib64/arm64/libvulkan.so \
+    system/lib64/arm64/libwebviewchromium_plat_support.so \
+    system/lib64/arm64/libz.so
+# endregion
+
+# region nandina
+# Project Nandina: ARM64 to RISC-V64 translation packages.
+# Note: Keep in sync with `berberis_all_arm64_to_riscv64_defaults` in Android.bp.
+BERBERIS_PRODUCT_PACKAGES_ARM64_TO_RISCV64 := \
+    libberberis_exec_region \
+    libberberis_proxy_libEGL \
+    libberberis_proxy_libGLESv1_CM \
+    libberberis_proxy_libGLESv2 \
+    libberberis_proxy_libGLESv3 \
+    libberberis_proxy_libOpenMAXAL \
+    libberberis_proxy_libOpenSLES \
+    libberberis_proxy_libaaudio \
+    libberberis_proxy_libamidi \
+    libberberis_proxy_libandroid \
+    libberberis_proxy_libandroid_runtime \
+    libberberis_proxy_libbinder_ndk \
+    libberberis_proxy_libc \
+    libberberis_proxy_libcamera2ndk \
+    libberberis_proxy_libjnigraphics \
+    libberberis_proxy_libm \
+    libberberis_proxy_libmediandk \
+    libberberis_proxy_libnativehelper \
+    libberberis_proxy_libnativewindow \
+    libberberis_proxy_libneuralnetworks \
+    libberberis_proxy_libvulkan \
+    libberberis_proxy_libwebviewchromium_plat_support \
+    berberis_prebuilt_arm64 \
+    berberis_program_runner_binfmt_misc_arm64 \
+    berberis_program_runner_arm64 \
+    nandina_program_runner_arm64 \
+    libnandina \
+    libgui_digitalis_guest_stub.native_bridge
+
+BERBERIS_PRODUCT_PACKAGES_ARM64_TO_RISCV64 += $(NATIVE_BRIDGE_PRODUCT_PACKAGES)
+
+BERBERIS_DISTRIBUTION_ARTIFACTS_ARM64_TO_RISCV64 := \
+    system/bin/arm64/app_process64 \
+    system/bin/arm64/linker64 \
+    system/bin/berberis_program_runner_binfmt_misc_arm64 \
+    system/bin/berberis_program_runner_arm64 \
+    system/bin/nandina_program_runner_arm64 \
+    system/etc/binfmt_misc/arm64_dyn \
+    system/etc/binfmt_misc/arm64_exe \
+    system/etc/init/berberis.rc \
+    system/etc/ld.config.arm64.txt \
+    system/lib64/libnandina.so \
+    system/lib64/libberberis_exec_region.so \
+    system/lib64/libberberis_proxy_libEGL.so \
+    system/lib64/libberberis_proxy_libGLESv1_CM.so \
+    system/lib64/libberberis_proxy_libGLESv2.so \
+    system/lib64/libberberis_proxy_libGLESv3.so \
+    system/lib64/libberberis_proxy_libOpenMAXAL.so \
+    system/lib64/libberberis_proxy_libOpenSLES.so \
+    system/lib64/libberberis_proxy_libaaudio.so \
+    system/lib64/libberberis_proxy_libamidi.so \
+    system/lib64/libberberis_proxy_libandroid.so \
+    system/lib64/libberberis_proxy_libandroid_runtime.so \
+    system/lib64/libberberis_proxy_libbinder_ndk.so \
+    system/lib64/libberberis_proxy_libc.so \
+    system/lib64/libberberis_proxy_libcamera2ndk.so \
+    system/lib64/libberberis_proxy_libjnigraphics.so \
+    system/lib64/libberberis_proxy_libm.so \
+    system/lib64/libberberis_proxy_libmediandk.so \
+    system/lib64/libberberis_proxy_libnativehelper.so \
+    system/lib64/libberberis_proxy_libnativewindow.so \
+    system/lib64/libberberis_proxy_libneuralnetworks.so \
+    system/libberberis_proxy_libvulkan.so \
     system/lib64/libberberis_proxy_libwebviewchromium_plat_support.so \
     system/lib64/arm64/ld-android.so \
     system/lib64/arm64/libEGL.so \

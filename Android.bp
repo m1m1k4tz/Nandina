@@ -589,6 +589,9 @@ soong_config_string_variable {
         // region digitalis
         "arm64_to_x86_64", // BUILD_BERBERIS_ARM64_TO_X86_64 (Digitalis)
         // endregion
+        // region nandina
+        "arm64_to_riscv64", // BUILD_BERBERIS_ARM64_TO_RISCV64 (Project Nandina)
+        // endregion
     ],
 }
 
@@ -608,6 +611,14 @@ berberis_phony_rule {
                 defaults: [
                     "berberis_all_deps_defaults",
                     "berberis_all_arm64_to_x86_64_defaults",
+                ],
+                enabled: true,
+            },
+            // endregion
+            // region nandina
+            arm64_to_riscv64: {
+                defaults: [
+                    "berberis_all_arm64_to_riscv64_defaults",
                 ],
                 enabled: true,
             },
@@ -708,6 +719,27 @@ cc_library_shared {
                 "libberberis_guest_loader_arm64",
             ],
         },
+        // region nandina
+        riscv64: {
+            static_libs: [
+                "libberberis_code_gen_lib_arm64",
+                "libberberis_guest_abi_arm64",
+                "libberberis_interpreter_arm64",
+                "libberberis_intrinsics_arm64",
+                "libberberis_lite_translator_arm64_to_riscv64",
+                "libberberis_runtime_primitives_arm64",
+            ],
+            whole_static_libs: [
+                "libberberis_guest_loader_arm64",
+                "libberberis_guest_os_primitives_arm64",
+                "libberberis_guest_state_arm64",
+                "libberberis_runtime_arm64",
+            ],
+            export_static_lib_headers: [
+                "libberberis_guest_loader_arm64",
+            ],
+        },
+        // endregion
     },
     target: {
         android: {
@@ -728,6 +760,110 @@ cc_library_shared {
                 "libziparchive",
                 "libz",
                 // endregion
+            ],
+            shared_libs: [
+                "libandroid",
+                "libdl_android",
+            ],
+        },
+    },
+}
+// endregion
+
+// region nandina - Project Nandina: ARM64-to-RISC-V64 NativeBridge (libnandina.so).
+phony_rule_defaults {
+    name: "berberis_all_arm64_to_riscv64_defaults",
+    phony_deps: [
+        "libberberis_exec_region",
+        "libberberis_proxy_libEGL",
+        "libberberis_proxy_libGLESv1_CM",
+        "libberberis_proxy_libGLESv2",
+        "libberberis_proxy_libGLESv3",
+        "libberberis_proxy_libOpenMAXAL",
+        "libberberis_proxy_libOpenSLES",
+        "libberberis_proxy_libaaudio",
+        "libberberis_proxy_libamidi",
+        "libberberis_proxy_libandroid",
+        "libberberis_proxy_libandroid_runtime",
+        "libberberis_proxy_libbinder_ndk",
+        "libberberis_proxy_libc",
+        "libberberis_proxy_libcamera2ndk",
+        "libberberis_proxy_libjnigraphics",
+        "libberberis_proxy_libm",
+        "libberberis_proxy_libmediandk",
+        "libberberis_proxy_libnativehelper",
+        "libberberis_proxy_libnativewindow",
+        "libberberis_proxy_libneuralnetworks",
+        "libberberis_proxy_libvulkan",
+        "libberberis_proxy_libwebviewchromium_plat_support",
+        "berberis_prebuilt_arm64",
+        "berberis_program_runner_binfmt_misc_arm64",
+        "berberis_program_runner_arm64",
+        "nandina_program_runner_arm64",
+        "libnandina",
+    ],
+}
+
+cc_library_shared {
+    name: "libnandina",
+    defaults: ["berberis_arm64_defaults"],
+    host_supported: false,
+    enabled: false,
+    static_libs: [
+        "libbase",
+        "libberberis_assembler",
+        "libberberis_base",
+        "libberberis_elf_backed_exec_region",
+        "libberberis_instrument",
+        "libberberis_intrinsics_arm64",
+        "libberberis_kernel_api_arm64",
+        "libberberis_runtime_primitives",
+        "libberberis_tinyloader",
+    ],
+    whole_static_libs: [
+        "libberberis_proxy_loader_arm64",
+    ],
+    export_static_lib_headers: [
+        "libberberis_proxy_loader_arm64",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    arch: {
+        riscv64: {
+            enabled: true,
+            static_libs: [
+                "libberberis_code_gen_lib_arm64",
+                "libberberis_guest_abi_arm64",
+                "libberberis_interpreter_arm64",
+                "libberberis_lite_translator_arm64_to_riscv64",
+                "libberberis_runtime_primitives_arm64",
+            ],
+            whole_static_libs: [
+                "libberberis_guest_loader_arm64",
+                // Proxy libraries reference symbols from guest_os_primitives,
+                // so we need to keep them all.
+                "libberberis_guest_os_primitives_arm64",
+                // Android debuggerd references symbols from get_cpu_state.
+                "libberberis_guest_state_arm64",
+                "libberberis_runtime_arm64",
+            ],
+            export_static_lib_headers: [
+                "libberberis_guest_loader_arm64",
+            ],
+        },
+    },
+    target: {
+        android: {
+            whole_static_libs: [
+                "libberberis_jni_arm64",
+                "libberberis_native_activity_arm64",
+                "libberberis_native_bridge_arm64",
+                "libberberis_digitalis_extra_proxy_arm64",
+            ],
+            static_libs: [
+                "libziparchive",
+                "libz",
             ],
             shared_libs: [
                 "libandroid",

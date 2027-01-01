@@ -227,6 +227,13 @@ cc_library_static {
                 "arm64/gen_syscall_numbers_x86_64.cc",
             ],
         },
+        // region nandina
+        riscv64: {
+            srcs: [
+                "arm64/gen_syscall_numbers_riscv64.cc",
+            ],
+        },
+        // endregion
     },
     srcs: [
         "arm64/guest_setjmp.cc",
