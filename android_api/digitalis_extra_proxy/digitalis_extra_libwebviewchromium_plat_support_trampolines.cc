@@ -51,7 +51,7 @@
 // JavaVM*-taking entry point with dedicated native-bridge handling, and the
 // observed path is the app calling the individual Register* symbols directly.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include <jni.h>
 
@@ -165,4 +165,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINES("libwebviewchromium_plat_support.so",
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

@@ -214,7 +214,7 @@ void DigitalisInjectQtPluginPath(
     // to the guest, but Qt-on-Android may probe the host ABI via JNI; cover
     // both bases.
     static constexpr const char* kAliasAbiSuffixes[] = {
-        "_x86_64.so", "_x86.so", "_armeabi-v7a.so"};
+        "_x86_64.so", "_riscv64.so", "_x86.so", "_armeabi-v7a.so"};
     struct dirent* ent;
     while ((ent = readdir(dir)) != nullptr) {
       const char* name = ent->d_name;

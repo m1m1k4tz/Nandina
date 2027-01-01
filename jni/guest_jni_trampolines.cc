@@ -20,6 +20,7 @@
 #include <jni.h>
 #include <stdint.h>
 #include <cstddef>
+#include <memory>
 
 #include "berberis/base/bit_util.h"
 #include "berberis/base/logging.h"

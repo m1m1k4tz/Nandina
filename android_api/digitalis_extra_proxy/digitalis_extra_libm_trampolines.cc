@@ -44,9 +44,12 @@
 //     is "skip the NaN/Inf check, call the regular function." Many apps
 //     statically link against these via -ffinite-math-only or older NDKs.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/proxy_loader/proxy_library_builder.h"
@@ -180,4 +183,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINES("libm.so", kDigitalisExtraLibmTrampolines)
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

@@ -88,6 +88,43 @@ bool android_link_namespaces(struct android_namespace_t* from,
 
 struct android_namespace_t* android_get_exported_namespace(const char* name);
 
+#if !defined(__BIONIC__)
+// Standalone host-Linux fallbacks when linking against glibc without Bionic's
+// libdl_android. Marked weak so a Bionic compatibility layer can override them.
+__attribute__((weak)) void* android_dlopen_ext(const char* filename,
+                                               int flags,
+                                               const struct android_dlextinfo* /* extinfo */) {
+  return dlopen(filename, flags);
+}
+
+__attribute__((weak)) bool android_init_anonymous_namespace(
+    const char* /* shared_libs_sonames */,
+    const char* /* library_search_path */) {
+  return false;
+}
+
+__attribute__((weak)) struct android_namespace_t* android_create_namespace(
+    const char* /* name */,
+    const char* /* ld_library_path */,
+    const char* /* default_library_path */,
+    uint64_t /* type */,
+    const char* /* permitted_when_isolated_path */,
+    struct android_namespace_t* /* parent */) {
+  return nullptr;
+}
+
+__attribute__((weak)) bool android_link_namespaces(struct android_namespace_t* /* from */,
+                                                   struct android_namespace_t* /* to */,
+                                                   const char* /* shared_libs_sonames */) {
+  return false;
+}
+
+__attribute__((weak)) struct android_namespace_t* android_get_exported_namespace(
+    const char* /* name */) {
+  return nullptr;
+}
+#endif  // !defined(__BIONIC__)
+
 }  // extern "C"
 
 namespace android {
@@ -509,7 +546,9 @@ const struct android::NativeBridgeRuntimeValues* GetAppEnvByIsa(const char* app_
     return nullptr;
   }
 
-  if (strcmp(app_isa, berberis::kGuestIsa) == 0) {
+  if (strcmp(app_isa, berberis::kGuestIsa) == 0 ||
+      (berberis::kNativeBridgeRuntimeValues.cpu_abi != nullptr &&
+       strcmp(app_isa, berberis::kNativeBridgeRuntimeValues.cpu_abi) == 0)) {
     return &berberis::kNativeBridgeRuntimeValues;
   }
 
@@ -851,12 +890,17 @@ const char* GetJMethodShorty(JNIEnv* env, jmethodID mid) {
   return (g_runtime_callbacks->getMethodShorty)(env, mid);
 }
 
+void SetNativeBridgeRuntimeCallbacksForTesting(
+    const android::NativeBridgeRuntimeCallbacks* callbacks) {
+  g_runtime_callbacks = callbacks;
+}
+
 }  // namespace berberis
 
 extern "C" {
 // "NativeBridgeItf" is effectively an API (it is the name of the symbol that
 // will be loaded by the native bridge library).
-android::NativeBridgeCallbacks NativeBridgeItf = {
+__attribute__((visibility("default"))) android::NativeBridgeCallbacks NativeBridgeItf = {
     kNativeBridgeCallbackVersion,
     &native_bridge_initialize,
     &native_bridge_loadLibrary,

@@ -52,7 +52,7 @@
 // The two AHB-only getters always forward directly — they exist solely for this
 // extension, so there is no non-AHB path to protect.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include <cstdint>
 
@@ -175,4 +175,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libvulkan.so", kDigitalisLibVulka
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

@@ -19,9 +19,15 @@
 
 #include <jni.h>
 
+namespace android {
+struct NativeBridgeRuntimeCallbacks;
+}  // namespace android
+
 namespace berberis {
 
 const char* GetJMethodShorty(JNIEnv* env, jmethodID mid);
+void SetNativeBridgeRuntimeCallbacksForTesting(
+    const android::NativeBridgeRuntimeCallbacks* callbacks);
 
 }  // namespace berberis
 

@@ -2,3 +2,5 @@
 /build*/
 /.spannercg/
 *.scip
+/package.json
+/.dev-stub-server.mjs

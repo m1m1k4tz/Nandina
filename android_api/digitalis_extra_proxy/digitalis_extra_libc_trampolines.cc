@@ -34,7 +34,7 @@
 // guest ABI differs and they need custom marshaling beyond the scope of this
 // file.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include <pthread.h>
 
@@ -171,4 +171,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libc.so", kDigitalisLibcPthreadOv
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

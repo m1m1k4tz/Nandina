@@ -22,7 +22,7 @@
 // instead of aborting closes the gap without a GFXStream change. Registered for
 // both libGLESv2.so and libGLESv3.so.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include "berberis/proxy_loader/proxy_library_builder.h"
 
@@ -45,4 +45,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINES("libGLESv3.so", kDigitalisExtraLibGLESv3Tra
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

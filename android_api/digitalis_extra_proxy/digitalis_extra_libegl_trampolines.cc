@@ -51,7 +51,7 @@
 // register class matters to the trampoline generator. Integer widths and float
 // parameters follow the ANGLE prototypes exactly.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include <cstdint>
 #include <cstring>
@@ -382,4 +382,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libEGL.so", kDigitalisLibEGLOverr
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

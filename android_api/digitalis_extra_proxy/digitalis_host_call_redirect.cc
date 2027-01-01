@@ -55,7 +55,7 @@ namespace berberis {
 
 namespace {
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 bool IsHostSystemLibPath(const char* path) {
   return std::strncmp(path, "/system/", 8) == 0 || std::strncmp(path, "/apex/", 6) == 0 ||
@@ -145,7 +145,7 @@ __attribute__((constructor(102))) void RegisterHostCallRedirect() {
   SetHandleNoExecHook(RedirectHostSystemLibCallToGuest);
 }
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 }  // namespace
 

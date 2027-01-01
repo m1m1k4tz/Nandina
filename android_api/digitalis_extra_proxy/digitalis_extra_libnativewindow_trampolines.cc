@@ -25,7 +25,7 @@
 // ANativeWindow_lock's ANativeWindow_Buffer::stride is repaired for planar YUV
 // windows -- see DoDigitalisANativeWindowLock below.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include <dlfcn.h>
 
@@ -322,4 +322,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libandroid.so",
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

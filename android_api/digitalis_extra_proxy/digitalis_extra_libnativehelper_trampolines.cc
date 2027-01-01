@@ -36,7 +36,7 @@
 // not use `callee` — the host inlines jniThrowExceptionFmt as a static header
 // function, so no host symbol exists to dlsym.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include <jni.h>
 
@@ -260,4 +260,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINES("libnativehelper.so",
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

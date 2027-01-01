@@ -44,7 +44,7 @@
 // Host functions are reached via the dlsym'd `callee` (not by name) so this
 // static lib adds no libbinder_ndk link dependency to libberberis_arm64.so.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))
 
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/guest_abi/guest_function_wrapper.h"
@@ -89,4 +89,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINES("libbinder_ndk.so", kDigitalisExtraLibbinde
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || (defined(__riscv) && (__riscv_xlen == 64))

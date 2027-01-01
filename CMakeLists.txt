@@ -28,6 +28,7 @@ file(MAKE_DIRECTORY ${NANDINA_GEN_ASM_DIR})
 set(NANDINA_ASM_COMMON_INL ${NANDINA_GEN_ASM_DIR}/gen_assembler_common_riscv-inl.h)
 set(NANDINA_ASM_RV64_INL ${NANDINA_GEN_ASM_DIR}/gen_assembler_riscv64-inl.h)
 set(NANDINA_ASM_RV64_USING_INL ${NANDINA_GEN_ASM_DIR}/gen_assembler_riscv64-using-inl.h)
+set(NANDINA_JNI_TRAMPOLINES_INL ${NANDINA_GEN_INCLUDE_DIR}/jni_trampolines-inl.h)
 
 add_custom_command(
   OUTPUT ${NANDINA_ASM_COMMON_INL} ${NANDINA_ASM_RV64_INL}
@@ -66,12 +67,28 @@ add_custom_target(nandina_gen_asm DEPENDS
   ${NANDINA_ASM_RV64_USING_INL}
 )
 
+add_custom_command(
+  OUTPUT ${NANDINA_JNI_TRAMPOLINES_INL}
+  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/jni/gen_jni_trampolines.py
+    ${NANDINA_JNI_TRAMPOLINES_INL}
+    ${CMAKE_CURRENT_SOURCE_DIR}/jni/api.json
+  DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/jni/gen_jni_trampolines.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/jni/api.json
+  COMMENT "Generating JNI trampoline dispatch table"
+)
+
+add_custom_target(nandina_gen_jni DEPENDS
+  ${NANDINA_JNI_TRAMPOLINES_INL}
+)
+
 set(NANDINA_INCLUDE_DIRS
   ${NANDINA_GEN_INCLUDE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims
   ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/guest_state/include
   ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/guest_state_accessor/include
   ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/android_api/linker/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/android_api/digitalis_extra_proxy/include
   ${CMAKE_CURRENT_SOURCE_DIR}/proxy_loader/include
   ${CMAKE_CURRENT_SOURCE_DIR}/assembler/include
   ${CMAKE_CURRENT_SOURCE_DIR}/base/include
@@ -93,9 +110,12 @@ set(NANDINA_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/intrinsics/all_to_riscv64/include
   ${CMAKE_CURRENT_SOURCE_DIR}/intrinsics/arm64_to_all/include
   ${CMAKE_CURRENT_SOURCE_DIR}/intrinsics/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/jni/include
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api/arm64/include
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api/include
   ${CMAKE_CURRENT_SOURCE_DIR}/lite_translator/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/native_activity/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/native_bridge/include
   ${CMAKE_CURRENT_SOURCE_DIR}/program_runner/include
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime_primitives/include
@@ -230,8 +250,37 @@ set(NANDINA_CORE_SRCS
   runtime/arm64/translator_riscv64.cc
 )
 
+set(NANDINA_BRIDGE_SRCS
+  # jni
+  jni/guest_jni_trampolines.cc
+  jni/jni_trampolines.cc
+
+  # native_activity
+  native_activity/native_activity_wrapper.cc
+
+  # native_bridge (arm64)
+  native_bridge/native_bridge.cc
+  native_bridge/arm64/native_bridge.cc
+  native_bridge/arm64/digitalis_app_support.cc
+
+  # digitalis_extra_proxy (arm64 on x86_64/riscv64)
+  android_api/digitalis_extra_proxy/digitalis_extra_libbinder_ndk_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libc_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libcamera2ndk_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libegl_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libglesv2_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libm_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libnativehelper_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libnativewindow_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libvulkan_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_extra_libwebviewchromium_plat_support_trampolines.cc
+  android_api/digitalis_extra_proxy/digitalis_host_call_redirect.cc
+  android_api/digitalis_extra_proxy/named_trampoline_override.cc
+)
+
 add_library(nandina_core STATIC ${NANDINA_CORE_SRCS})
 add_dependencies(nandina_core nandina_gen_asm)
+set_target_properties(nandina_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nandina_core PUBLIC ${NANDINA_INCLUDE_DIRS})
 target_include_directories(nandina_core PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -241,7 +290,26 @@ target_include_directories(nandina_core PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arm64
 )
-target_link_libraries(nandina_core PUBLIC pthread dl atomic)
+target_link_libraries(nandina_core PUBLIC pthread dl atomic m)
+
+# Shared Android NativeBridge library: libnandina.so
+add_library(nandina SHARED ${NANDINA_BRIDGE_SRCS})
+add_dependencies(nandina nandina_gen_asm nandina_gen_jni)
+set_target_properties(nandina PROPERTIES
+  OUTPUT_NAME nandina
+  POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(nandina PUBLIC ${NANDINA_INCLUDE_DIRS})
+target_include_directories(nandina PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/jni
+  ${CMAKE_CURRENT_SOURCE_DIR}/native_bridge
+  ${CMAKE_CURRENT_SOURCE_DIR}/android_api/digitalis_extra_proxy
+)
+target_link_libraries(nandina
+  PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,nandina_core>
+  PUBLIC pthread dl atomic m
+)
 
 add_executable(nandina_program_runner_arm64
   program_runner/main.cc
@@ -258,6 +326,7 @@ if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
   enable_testing()
   add_executable(nandina_host_tests
     tests/nandina_phase1_host_test.cc
+    tests/nandina_phase3_native_bridge_test.cc
     assembler/rv64_assembler_test.cc
     lite_translator/arm64_to_riscv64/lite_translator_arm64_to_riscv64_lockstep_test.cc
     guest_state/arm64/get_cpu_state_test.cc
@@ -271,9 +340,17 @@ if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
     base/bit_util_test.cc
     base/format_buffer_test.cc
   )
+  add_dependencies(nandina_host_tests nandina)
+  set_target_properties(nandina_host_tests PROPERTIES
+    BUILD_RPATH "$<TARGET_FILE_DIR:nandina>"
+  )
   target_include_directories(nandina_host_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/native_bridge
   )
-  target_link_libraries(nandina_host_tests PRIVATE nandina_core GTest::gtest_main)
+  target_compile_definitions(nandina_host_tests PRIVATE
+    NANDINA_SHARED_LIB_PATH="$<TARGET_FILE:nandina>"
+  )
+  target_link_libraries(nandina_host_tests PRIVATE nandina GTest::gtest_main)
   add_test(NAME nandina_host_tests COMMAND nandina_host_tests)
 endif()

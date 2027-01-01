@@ -32,6 +32,10 @@
 // We do not have <android/dlfcn.h> for non-bionic environments
 // such as glibc this part is copy of necessary structures from
 // <android/dlext.h>
+#ifndef ANDROID_DLEXT_USE_NAMESPACE
+#define ANDROID_DLEXT_USE_NAMESPACE 0x200
+#endif
+
 struct android_namespace_t;
 
 struct android_dlextinfo {
@@ -43,6 +47,10 @@ struct android_dlextinfo {
   off64_t library_fd_offset;
   struct android_namespace_t* library_namespace;
 };
+
+extern "C" void* android_dlopen_ext(const char* filename,
+                                    int flags,
+                                    const struct android_dlextinfo* extinfo);
 #endif
 
 namespace berberis {
