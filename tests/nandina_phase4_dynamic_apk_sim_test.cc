@@ -32,6 +32,7 @@
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/jni/jni_trampolines.h"
+#include "berberis/native_bridge/jmethod_shorty.h"
 #include "berberis/native_bridge/native_bridge.h"
 #include "berberis/runtime/berberis.h"
 #include "berberis/runtime_primitives/host_code.h"
