@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Project Nandina (libnandina.so) — AOSP 16 / RISE RISC-V64 Local Manifest
+
+  Drop this file into your AOSP checkout at:
+      .repo/local_manifests/nandina.xml
+  Then run:
+      repo sync -j$(nproc) frameworks/libs/binary_translation frameworks/libs/native_bridge_support
+-->
+<manifest>
+  <remote name="nandina-github" fetch="https://github.com/" />
+
+  <!-- Replace upstream Berberis with Project Nandina (arm64-v8a -> riscv64) -->
+  <remove-project name="platform/frameworks/libs/binary_translation" />
+  <project
+      path="frameworks/libs/binary_translation"
+      name="m1m1k4tz/Nandina"
+      remote="nandina-github"
+      revision="main" />
+
+  <!-- Ensure frameworks/libs/native_bridge_support is present for RV64 host patching -->
+  <!-- (Already included in standard AOSP/RISE manifests; uncomment only if omitted) -->
+  <!--
+  <project
+      path="frameworks/libs/native_bridge_support"
+      name="platform/frameworks/libs/native_bridge_support"
+      groups="pdk" />
+  -->
+</manifest>

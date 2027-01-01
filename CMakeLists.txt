@@ -317,13 +317,48 @@ add_executable(nandina_program_runner_arm64
 )
 target_link_libraries(nandina_program_runner_arm64 PRIVATE nandina_core)
 
+enable_testing()
+
+# Phase 4A: AOSP native_bridge_support RV64 patcher & Soong/PRODUCT_PACKAGES validator.
+# Never mutates refs/native_bridge_support in-place; operates on a temp copy in
+# ${CMAKE_CURRENT_BINARY_DIR}/nbs_check.
+set(NANDINA_NBS_PATCHER "${CMAKE_CURRENT_SOURCE_DIR}/aosp_patches/apply_aosp_riscv64_native_bridge.py")
+set(NANDINA_NBS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support")
+set(NANDINA_NBS_WORK_DIR "${CMAKE_CURRENT_BINARY_DIR}/nbs_check")
+
+if(EXISTS "${NANDINA_NBS_DIR}/Android.bp")
+  set(NANDINA_AOSP_WIRING_CMD
+    python3 "${NANDINA_NBS_PATCHER}"
+      --nbs-dir "${NANDINA_NBS_DIR}"
+      --nandina-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+      --work-dir "${NANDINA_NBS_WORK_DIR}"
+      --dry-run
+  )
+else()
+  set(NANDINA_AOSP_WIRING_CMD
+    python3 "${NANDINA_NBS_PATCHER}"
+      --nandina-dir "${CMAKE_CURRENT_SOURCE_DIR}"
+      --work-dir "${NANDINA_NBS_WORK_DIR}"
+      --self-test
+  )
+endif()
+
+add_test(
+  NAME nandina_phase4_aosp_wiring_test
+  COMMAND ${NANDINA_AOSP_WIRING_CMD}
+)
+
+add_custom_target(nandina_check_aosp_wiring
+  COMMAND ${NANDINA_AOSP_WIRING_CMD}
+  COMMENT "Validating AOSP native_bridge_support RV64 patcher and enable_arm64_to_riscv64.mk wiring"
+)
+
 set(NANDINA_GTEST_DIR "/usr/src/googletest" CACHE PATH "Path to googletest sources")
 if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
   set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
   set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
   add_subdirectory("${NANDINA_GTEST_DIR}" googletest_build EXCLUDE_FROM_ALL)
 
-  enable_testing()
   add_executable(nandina_host_tests
     tests/nandina_phase1_host_test.cc
     tests/nandina_phase3_native_bridge_test.cc
