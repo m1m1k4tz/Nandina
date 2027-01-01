@@ -97,6 +97,7 @@ AOSP_PLATFORM_GUEST_LIBS: Set[str] = {
     "libbase",
     "libc",
     "libc++",
+    "libclcore.bc",
     "libcompiler_rt",
     "libcrypto",
     "libcutils",
@@ -195,7 +196,6 @@ REQUIRED_NBS_MODULES: Set[str] = {
     "native_bridge_proxy_libcamera2ndk_api_checker_files",
     "native_bridge_proxy_libcamera2ndk_files",
     "native_bridge_proxy_libjnigraphics_files",
-    "native_bridge_proxy_libm_defaults",
     "native_bridge_proxy_libmediandk_files",
     "native_bridge_proxy_libnativehelper_files",
     "native_bridge_proxy_libnativewindow_files",
@@ -910,33 +910,40 @@ def parse_makefile_vars(mk_path: Path) -> Dict[str, List[str]]:
 def expand_mk_package_list(
     tokens: Sequence[str], env: Dict[str, List[str]], depth: int = 0
 ) -> List[str]:
-    """Expand simple `$(VAR)` and `$(addsuffix .native_bridge,$(VAR))` expressions."""
+    """Expand simple `$(VAR)`, `$(addsuffix ...)`, and `$(addprefix ...)` expressions."""
     if depth > 6:
         return list(tokens)
     joined = " ".join(tokens)
 
-    # Expand $(addsuffix <suffix>,$(VAR))
-    addsuffix_re = re.compile(r"\$\(addsuffix\s+([^,\s]+)\s*,\s*\$\(([A-Za-z0-9_]+)\)\)")
-    while True:
-        m = addsuffix_re.search(joined)
-        if not m:
-            break
-        suffix, var_name = m.group(1), m.group(2)
-        expanded = [
-            f"{item}{suffix}"
-            for item in expand_mk_package_list(env.get(var_name, []), env, depth + 1)
-        ]
-        joined = joined[: m.start()] + " ".join(expanded) + joined[m.end() :]
-
-    # Expand plain $(VAR)
+    addsuffix_re = re.compile(r"\$\(addsuffix\s+([^,\s]+)\s*,\s*([^()]*)\)")
+    addprefix_re = re.compile(r"\$\(addprefix\s+([^,\s]+)\s*,\s*([^()]*)\)")
     var_re = re.compile(r"\$\(([A-Za-z0-9_]+)\)")
-    while True:
+
+    for _ in range(32):
+        changed = False
         m = var_re.search(joined)
-        if not m:
+        if m:
+            var_name = m.group(1)
+            expanded = expand_mk_package_list(env.get(var_name, []), env, depth + 1)
+            joined = joined[: m.start()] + " ".join(expanded) + joined[m.end() :]
+            changed = True
+            continue
+        m = addsuffix_re.search(joined)
+        if m:
+            suffix, items_str = m.group(1), m.group(2)
+            expanded = [f"{item}{suffix}" for item in items_str.split() if item]
+            joined = joined[: m.start()] + " ".join(expanded) + joined[m.end() :]
+            changed = True
+            continue
+        m = addprefix_re.search(joined)
+        if m:
+            prefix, items_str = m.group(1), m.group(2)
+            expanded = [f"{prefix}{item}" for item in items_str.split() if item]
+            joined = joined[: m.start()] + " ".join(expanded) + joined[m.end() :]
+            changed = True
+            continue
+        if not changed:
             break
-        var_name = m.group(1)
-        expanded = expand_mk_package_list(env.get(var_name, []), env, depth + 1)
-        joined = joined[: m.start()] + " ".join(expanded) + joined[m.end() :]
 
     return [t for t in joined.split() if t and not t.startswith("$(")]
 
