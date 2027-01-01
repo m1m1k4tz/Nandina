@@ -138,6 +138,8 @@ class ArenaAllocator {
  public:
   using value_type = T;
 
+  ArenaAllocator() = default;
+
   // Allow passing arena as allocator arg of STL container ctor.
   ArenaAllocator(Arena* arena) : arena_(arena) {}  // NOLINT(runtime/explicit)
 
@@ -158,7 +160,7 @@ class ArenaAllocator {
   Arena* arena() const { return arena_; }
 
  private:
-  Arena* arena_;
+  Arena* arena_ = nullptr;
 };
 
 }  // namespace berberis

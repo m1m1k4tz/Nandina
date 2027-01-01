@@ -133,7 +133,7 @@ TEST(TranslationCacheTest, AddAndLockForWrapping) {
   ASSERT_FALSE(tc.AddAndLockForWrapping(kGuestPC + 64));
 }
 
-HostCodeAddr kHostCodeStub = AsHostCodeAddr(AsHostCode(0xdead'beef));
+HostCodeAddr kHostCodeStub = AsHostCodeAddr(AsHostCode(uintptr_t{0xdead'beef}));
 
 void TestWrappingWorker(TranslationCache* tc, GuestAddr pc) {
   while (true) {

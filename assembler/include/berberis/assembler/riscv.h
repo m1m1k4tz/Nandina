@@ -19,6 +19,7 @@
 
 #include <cstddef>  // std::size_t
 #include <cstdint>
+#include <optional>
 #include <type_traits>  // std::enable_if, std::is_integral
 
 #include "berberis/assembler/common.h"

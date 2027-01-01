@@ -1,0 +1,269 @@
+cmake_minimum_required(VERSION 3.24)
+project(nandina LANGUAGES C CXX ASM)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_compile_options(
+  -Wall
+  -Wextra
+  -Wno-unused-parameter
+  -Wno-missing-field-initializers
+  -fno-exceptions
+  -fno-rtti
+)
+
+add_compile_definitions(
+  ANDROID
+  BERBERIS_GUEST_LP64
+  NATIVE_BRIDGE_GUEST_ARCH_ARM64
+)
+
+set(NANDINA_GEN_INCLUDE_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen_include)
+set(NANDINA_GEN_ASM_DIR ${NANDINA_GEN_INCLUDE_DIR}/berberis/assembler)
+file(MAKE_DIRECTORY ${NANDINA_GEN_ASM_DIR})
+
+set(NANDINA_ASM_COMMON_INL ${NANDINA_GEN_ASM_DIR}/gen_assembler_common_riscv-inl.h)
+set(NANDINA_ASM_RV64_INL ${NANDINA_GEN_ASM_DIR}/gen_assembler_riscv64-inl.h)
+set(NANDINA_ASM_RV64_USING_INL ${NANDINA_GEN_ASM_DIR}/gen_assembler_riscv64-using-inl.h)
+
+add_custom_command(
+  OUTPUT ${NANDINA_ASM_COMMON_INL} ${NANDINA_ASM_RV64_INL}
+  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/assembler/gen_asm.py
+    --binary-assembler
+    ${NANDINA_ASM_COMMON_INL}
+    ${NANDINA_ASM_RV64_INL}
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv.json
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv64.json
+  DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/gen_asm.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/asm_defs.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv.json
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv64.json
+  COMMENT "Generating RV64 assembler headers"
+)
+
+add_custom_command(
+  OUTPUT ${NANDINA_ASM_RV64_USING_INL}
+  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/assembler/gen_asm.py
+    --using
+    ${NANDINA_ASM_RV64_USING_INL}
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv.json
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv64.json
+  DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/gen_asm.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/asm_defs.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv.json
+    ${CMAKE_CURRENT_SOURCE_DIR}/assembler/instructions/insn_def_riscv64.json
+  COMMENT "Generating RV64 assembler using-declarations"
+)
+
+add_custom_target(nandina_gen_asm DEPENDS
+  ${NANDINA_ASM_COMMON_INL}
+  ${NANDINA_ASM_RV64_INL}
+  ${NANDINA_ASM_RV64_USING_INL}
+)
+
+set(NANDINA_INCLUDE_DIRS
+  ${NANDINA_GEN_INCLUDE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims
+  ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/guest_state/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/guest_state_accessor/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/android_api/linker/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/proxy_loader/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/assembler/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/base/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/calling_conventions/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/code_gen_lib/arm64_to_all/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/code_gen_lib/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/decoder/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/device_arch_info/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_abi/arm64/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_abi/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_loader/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_os_primitives/arm64/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_os_primitives/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_state/arm64/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_state/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/instrument/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/interpreter/arm64/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/interpreter/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/intrinsics/all_to_riscv64/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/intrinsics/arm64_to_all/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/intrinsics/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api/arm64/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/program_runner/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime_primitives/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/tiny_loader/include
+)
+
+set(NANDINA_CORE_SRCS
+  # assembler
+  assembler/machine_code.cc
+
+  # base
+  base/config_globals.cc
+  base/exec_region.cc
+  base/format_buffer.cc
+  base/large_mmap.cc
+  base/mapped_file_fragment.cc
+  base/maps_snapshot.cc
+  base/memfd_backed_mmap.cc
+  base/mmap_posix.cc
+  base/prctl_helpers.cc
+  base/raw_syscall_riscv64.S
+  base/tracing.cc
+
+  # tiny_loader
+  tiny_loader/tiny_loader.cc
+  tiny_loader/tiny_symbol_table.cc
+
+  # proxy_loader
+  proxy_loader/proxy_library_builder.cc
+  proxy_loader/proxy_loader.cc
+
+  # guest_state (arm64)
+  guest_state/guest_state.cc
+  guest_state/arm64/get_cpu_state.cc
+  guest_state/arm64/guest_state_arch.cc
+
+  # guest_loader (arm64)
+  guest_loader/app_process.cc
+  guest_loader/guest_loader.cc
+  guest_loader/linker_callbacks.cc
+  guest_loader/linker_debug.cc
+  guest_loader/arm64/guest_loader_arch.cc
+  guest_loader/arm64/linker_callbacks_arch.cc
+
+  # guest_os_primitives (arm64 on riscv64)
+  guest_os_primitives/guest_map_shadow.cc
+  guest_os_primitives/guest_signal_action.cc
+  guest_os_primitives/guest_signal_action_arch.cc
+  guest_os_primitives/guest_signal_handling.cc
+  guest_os_primitives/guest_signal_handling_arch.cc
+  guest_os_primitives/guest_thread.cc
+  guest_os_primitives/guest_thread_clone.cc
+  guest_os_primitives/guest_thread_key.cc
+  guest_os_primitives/guest_thread_manager.cc
+  guest_os_primitives/guest_thread_map.cc
+  guest_os_primitives/guest_thread_pthread_create.cc
+  guest_os_primitives/guest_thread_pthread_create_arch.cc
+  guest_os_primitives/unmap_and_exit_riscv64.cc
+  guest_os_primitives/arm64/gen_syscall_numbers_riscv64.cc
+  guest_os_primitives/arm64/guest_setjmp.cc
+  guest_os_primitives/arm64/guest_signal.cc
+
+  # guest_abi (arm64)
+  guest_abi/arm64/guest_call.cc
+
+  # instrument
+  instrument/instrument.cc
+
+  # interpreter (arm64 on riscv64)
+  interpreter/arm64/faulty_memory_accesses_riscv64.cc
+  interpreter/arm64/interpreter-main.cc
+
+  # intrinsics (arm64)
+  intrinsics/arm64_to_all/intrinsics.cc
+
+  # kernel_api (arm64)
+  kernel_api/exec_emulation.cc
+  kernel_api/fcntl_emulation.cc
+  kernel_api/main_executable_real_path_emulation.cc
+  kernel_api/open_emulation.cc
+  kernel_api/runtime_bridge.cc
+  kernel_api/sigevent_emulation.cc
+  kernel_api/sys_mman_emulation.cc
+  kernel_api/sys_prctl_emulation.cc
+  kernel_api/sys_ptrace_emulation.cc
+  kernel_api/unistd_emulation.cc
+  kernel_api/arm64/epoll_emulation.cc
+  kernel_api/arm64/open_emulation.cc
+  kernel_api/arm64/syscall_emulation.cc
+  kernel_api/arm64/syscall_emulation_arch.cc
+
+  # code_gen_lib (all_to_riscv64)
+  code_gen_lib/all_to_riscv64/code_gen_lib.cc
+  code_gen_lib/all_to_riscv64/gen_wrapper.cc
+
+  # runtime_primitives
+  runtime_primitives/checks_arm64.cc
+  runtime_primitives/code_pool.cc
+  runtime_primitives/crash_reporter.cc
+  runtime_primitives/exec_region_anonymous.cc
+  runtime_primitives/guest_code_region.cc
+  runtime_primitives/guest_function_wrapper_impl.cc
+  runtime_primitives/host_entries.cc
+  runtime_primitives/host_function_wrapper_impl.cc
+  runtime_primitives/interpret_helpers_arm64.cc
+  runtime_primitives/known_guest_function_wrapper.cc
+  runtime_primitives/memory_region_reservation.cc
+  runtime_primitives/platform.cc
+  runtime_primitives/profiler_interface.cc
+  runtime_primitives/recovery_code.cc
+  runtime_primitives/signal_queue.cc
+  runtime_primitives/translation_cache.cc
+  runtime_primitives/virtual_guest_call_frame.cc
+  runtime_primitives/virtual_guest_call_frame_arm64.cc
+
+  # runtime (arm64 on riscv64)
+  runtime/berberis.cc
+  runtime/execute_guest.cc
+  runtime/execute_guest_call.cc
+  runtime/runtime_library.cc
+  runtime/runtime_library_riscv64.cc
+  runtime/translator.cc
+  runtime/arm64/init_guest_arch.cc
+  runtime/arm64/run_guest_call.cc
+  runtime/arm64/translator.cc
+  runtime/arm64/translator_riscv64.cc
+)
+
+add_library(nandina_core STATIC ${NANDINA_CORE_SRCS})
+add_dependencies(nandina_core nandina_gen_asm)
+target_include_directories(nandina_core PUBLIC ${NANDINA_INCLUDE_DIRS})
+target_include_directories(nandina_core PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_loader
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_os_primitives
+  ${CMAKE_CURRENT_SOURCE_DIR}/guest_os_primitives/arm64
+  ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arm64
+)
+target_link_libraries(nandina_core PUBLIC pthread dl atomic)
+
+add_executable(nandina_program_runner_arm64
+  program_runner/main.cc
+  program_runner/program_runner.cc
+)
+target_link_libraries(nandina_program_runner_arm64 PRIVATE nandina_core)
+
+if(EXISTS "/usr/src/googletest/CMakeLists.txt")
+  set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  add_subdirectory(/usr/src/googletest googletest_build EXCLUDE_FROM_ALL)
+
+  enable_testing()
+  add_executable(nandina_host_tests
+    tests/nandina_phase1_host_test.cc
+    guest_state/arm64/get_cpu_state_test.cc
+    calling_conventions/calling_conventions_riscv64_test.cc
+    calling_conventions/calling_conventions_arm64_test.cc
+    guest_abi/arm64/guest_arguments_test.cc
+    guest_abi/arm64/guest_params_test.cc
+    guest_abi/guest_function_wrapper_signature_test.cc
+    runtime_primitives/translation_cache_test.cc
+    runtime_primitives/signal_queue_test.cc
+    base/bit_util_test.cc
+    base/format_buffer_test.cc
+  )
+  target_include_directories(nandina_host_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_link_libraries(nandina_host_tests PRIVATE nandina_core GTest::gtest_main)
+  add_test(NAME nandina_host_tests COMMAND nandina_host_tests)
+endif()

@@ -558,7 +558,7 @@ bool SetGuestSignalHandler(int signal,
                            const Guest_sigaction* act,
                            Guest_sigaction* old_act,
                            int* error) {
-#if defined(__riscv)
+#if defined(__riscv) && (__riscv_xlen != 64)
   TRACE("ATTENTION: SetGuestSignalHandler is unimplemented - skipping it without raising an error");
   return true;
 #endif

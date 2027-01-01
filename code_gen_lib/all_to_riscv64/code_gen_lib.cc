@@ -18,24 +18,88 @@
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/assembler/rv64i.h"
+#include "berberis/base/checks.h"
+#include "berberis/base/config.h"
 #include "berberis/base/macros.h"
+#include "berberis/code_gen_lib/code_gen_lib_arch.h"
 #include "berberis/guest_state/guest_addr.h"
+#include "berberis/guest_state/guest_state.h"
+#include "berberis/instrument/trampolines.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
 
+namespace {
+
+void EmitCheckSignalsAndMaybeReturn(rv64i::Assembler* as) {
+  auto* skip = as->MakeLabel();
+  as->Lbu(as->t1,
+          {.base = rv64i::Assembler::fp,
+           .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))});
+  as->Beqz(as->t1, *skip);
+  as->Li(as->t1, reinterpret_cast<uint64_t>(kEntryExitGeneratedCode));
+  as->Jr(as->t1);
+  as->Bind(skip);
+}
+
+}  // namespace
+
 void GenTrampolineAdaptor(MachineCode* mc,
                           GuestAddr pc,
                           HostCode marshall,
                           const void* callee,
                           const char* name) {
-  UNUSED(mc, pc, marshall, callee, name);
+  rv64i::Assembler as(mc);
+
+  // Sync insn_addr and mark residence outside generated code.
+  as.Li(as.t0, pc);
+  as.Sd(as.t0,
+        {.base = rv64i::Assembler::fp,
+         .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.insn_addr))});
+  as.Li(as.t0, kOutsideGeneratedCode);
+  as.Sb(as.t0,
+        {.base = rv64i::Assembler::fp,
+         .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
+
+  if (kInstrumentTrampolines) {
+    if (auto instrument = GetOnTrampolineCall(name)) {
+      as.Mv(as.a0, as.fp);
+      as.Li(as.a1, reinterpret_cast<uint64_t>(name));
+      as.Li(as.t0, reinterpret_cast<uint64_t>(instrument));
+      as.Jalr(as.t0);
+    }
+  }
+
+  // void Trampoline(void*, ThreadState*);
+  as.Li(as.a0, reinterpret_cast<uint64_t>(callee));
+  as.Mv(as.a1, as.fp);
+  as.Li(as.t0, reinterpret_cast<uint64_t>(marshall));
+  as.Jalr(as.t0);
+
+  if (kInstrumentTrampolines) {
+    if (auto instrument = GetOnTrampolineReturn(name)) {
+      as.Mv(as.a0, as.fp);
+      as.Li(as.a1, reinterpret_cast<uint64_t>(name));
+      as.Li(as.t0, reinterpret_cast<uint64_t>(instrument));
+      as.Jalr(as.t0);
+    }
+  }
+
+  // Jump to guest return address (x30 for ARM64).
+  as.Ld(as.t0,
+        {.base = rv64i::Assembler::fp,
+         .disp = static_cast<int32_t>(kReturnAddressRegisterOffset)});
+  as.Li(as.t1, kInsideGeneratedCode);
+  as.Sb(as.t1,
+        {.base = rv64i::Assembler::fp,
+         .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
+  EmitIndirectDispatch(&as, as.t0);
+  as.Finalize();
 }
 
 void EmitDirectDispatch(rv64i::Assembler* as, GuestAddr pc, bool check_pending_signals) {
-  UNUSED(check_pending_signals);
   // insn_addr is passed between regions in s11.
   as->Li(as->s11, pc);
 
@@ -45,7 +109,9 @@ void EmitDirectDispatch(rv64i::Assembler* as, GuestAddr pc, bool check_pending_s
     return;
   }
 
-  // TODO(b/352784623): Check for pending signals.
+  if (check_pending_signals) {
+    EmitCheckSignalsAndMaybeReturn(as);
+  }
 
   CHECK_EQ(pc & GuestAddr{0xffff'0000'0000'0000U}, 0);
   as->Li(as->t1, reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(pc)));
@@ -65,7 +131,7 @@ void EmitIndirectDispatch(rv64i::Assembler* as, rv64i::Assembler::Register targe
     return;
   }
 
-  // TODO(b/352784623): Add check for signals.
+  EmitCheckSignalsAndMaybeReturn(as);
 
   auto main_table_ptr = TranslationCache::GetInstance()->main_table_ptr();
 

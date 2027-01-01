@@ -172,28 +172,30 @@ extern "C" {
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_NoExec() {
-  asm("unimp");
+  END_GENERATED_CODE("tail berberis_HandleNoExec");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_NotTranslated() {
-  // @plt is needed since the symbol is dynamically linked.
-  END_GENERATED_CODE("tail berberis_HandleNotTranslated@plt");
+  END_GENERATED_CODE("tail berberis_HandleNotTranslated");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Translating() {
-  asm("unimp");
+  // TODO(b/232598137): Run interpreter while translation is in progress.
+  END_GENERATED_CODE("ret");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Invalidating() {
-  asm("unimp");
+  // TODO(b/232598137): maybe call sched_yield() here.
+  END_GENERATED_CODE("ret");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Wrapping() {
-  asm("unimp");
+  // TODO(b/232598137): maybe call sched_yield() here.
+  END_GENERATED_CODE("ret");
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_HandleLiteCounterThresholdReached() {
-  asm("unimp");
+  END_GENERATED_CODE("tail berberis_HandleLiteCounterThresholdReached");
 }
 
 }  // extern "C"

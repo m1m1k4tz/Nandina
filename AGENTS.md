@@ -130,8 +130,17 @@ Guest arch is selected by the Soong config var `berberis.translation_arch` (`arm
 - Guard new host code with `#if defined(__riscv) && (__riscv_xlen == 64)` and `riscv64/` subdirs; never regress x86_64 host.
 - Unimplemented `SemanticsPlayer` callbacks in `lite_translator/arm64_to_riscv64` MUST fall back to the Tier-0 interpreter
   per-instruction — never `nop` or drop flags.
-- Planned RV64 regs: `s0`=`ThreadState*`, `s1`=guest `TPIDR_EL0`, `t0–t5` scratch (6-reg spill invariant),
-  `a0–a7`+`s2–s11` block-local LRU cache over `x0–x30`/`sp`; `sp`/`tp`/`gp` reserved.
+- Locked RV64 register map (audited against `refs/native_bridge_support`, `code_gen_lib/all_to_riscv64`, `runtime/runtime_library_riscv64.cc`, and `rv64i::Assembler`):
+  | RV64 Reg(s) | Role | Notes |
+  |---|---|---|
+  | `s0` (`fp`, `x8`) | Pinned `ThreadState*` | Matches `runtime_library_riscv64.cc` (`mv fp, a0`). |
+  | `s1` (`x9`) | Guest `TPIDR_EL0` (`ThreadState::tls`) | Cached across translated regions. |
+  | `s11` (`x27`) | Guest `insn_addr` between regions | Matches `code_gen_lib/all_to_riscv64` & `runtime_library_riscv64.cc`. |
+  | `a0–a7`, `s2–s10` (17 regs) | Block-local LRU cache over `x0–x30`/`sp` | `s11` excluded; `a0–a7` spilled around host calls. |
+  | `t0–t5` (6 regs) | Translator scratch (6-reg spill invariant) | `rv64i::Assembler` has no hidden macro scratch. |
+  | `t6` (`x31`) | Dispatcher / assembler temp | Free for `EmitDirect/IndirectDispatch` & macros. |
+  | `sp`, `tp`, `gp`, `ra` | Host-reserved | `tp` untouched (host TLS); `ra` for calls. |
+  (`refs/native_bridge_support` has zero external readers of `CPUState::flags`.)
 - Standalone harness: CMake/Ninja, `clang++ --target=riscv64-linux-gnu -march=rv64gcv_zba_zbb`, run under
   `qemu-riscv64 -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128,zba=true,zbb=true`.
 - Never modify `refs/` (incl. `refs/digitalis-meta/`). `/refs/`, `/build*/`, `/.spannercg/` are git-ignored.

@@ -18,6 +18,7 @@
 #define BERBERIS_RUNTIME_PRIMITIVES_GUEST_CODE_REGION_H_
 
 #include <cstddef>
+#include <string>
 
 #include "berberis/base/arena_alloc.h"
 #include "berberis/base/arena_map.h"

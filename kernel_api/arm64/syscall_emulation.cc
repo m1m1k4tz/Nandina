@@ -165,6 +165,81 @@ long RunGuestSyscall___NR_newfstatat(long arg_1, long arg_2, long arg_3, long ar
 // The syscall numbers are identical, so we reuse the same translation table.
 #if defined(__x86_64__)
 #include "gen_syscall_emulation_arm64_to_x86_64-inl.h"
+#elif defined(__riscv) && (__riscv_xlen == 64)
+long RunGuestSyscallImpl(long guest_nr,
+                         long arg_1,
+                         long arg_2,
+                         long arg_3,
+                         long arg_4,
+                         long arg_5,
+                         long arg_6) {
+  // ARM64 and RISC-V64 share asm-generic/unistd.h syscall numbers; only syscalls
+  // needing Berberis runtime interception/translation are dispatched explicitly.
+  switch (guest_nr) {
+    case 220:  // __NR_clone
+      return RunGuestSyscall___NR_clone(arg_1, arg_2, arg_3, arg_4, arg_5);
+    case 435:  // __NR_clone3
+      return RunGuestSyscall___NR_clone3(arg_1, arg_2);
+    case 57:  // __NR_close
+      return RunGuestSyscall___NR_close(arg_1);
+    case 436:  // __NR_close_range
+      return RunGuestSyscall___NR_close_range(arg_1, arg_2, arg_3);
+    case 24:  // __NR_dup3
+      return RunGuestSyscall___NR_dup3(arg_1, arg_2, arg_3);
+    case 21:  // __NR_epoll_ctl
+      return RunGuestSyscall___NR_epoll_ctl(arg_1, arg_2, arg_3, arg_4);
+    case 22:  // __NR_epoll_pwait
+      return RunGuestSyscall___NR_epoll_pwait(arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
+    case 441:  // __NR_epoll_pwait2
+      return RunGuestSyscall___NR_epoll_pwait2(arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
+    case 221:  // __NR_execve
+      return RunGuestSyscall___NR_execve(arg_1, arg_2, arg_3);
+    case 281:  // __NR_execveat
+      return RunGuestSyscall___NR_execveat(arg_1, arg_2, arg_3, arg_4, arg_5);
+    case 93:  // __NR_exit
+      return RunGuestSyscall___NR_exit(arg_1);
+    case 48:  // __NR_faccessat
+      return RunGuestSyscall___NR_faccessat(arg_1, arg_2, arg_3);
+    case 25:  // __NR_fcntl
+      return RunGuestSyscall___NR_fcntl(arg_1, arg_2, arg_3);
+    case 80:  // __NR_fstat
+      return RunGuestSyscall___NR_fstat(arg_1, arg_2);
+    case 44:  // __NR_fstatfs
+      return RunGuestSyscall___NR_fstatfs(arg_1, arg_2);
+    case 29:  // __NR_ioctl
+      return RunGuestSyscall___NR_ioctl(arg_1, arg_2, arg_3);
+    case 222:  // __NR_mmap
+      return RunGuestSyscall___NR_mmap(arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
+    case 226:  // __NR_mprotect
+      return RunGuestSyscall___NR_mprotect(arg_1, arg_2, arg_3);
+    case 216:  // __NR_mremap
+      return RunGuestSyscall___NR_mremap(arg_1, arg_2, arg_3, arg_4, arg_5);
+    case 215:  // __NR_munmap
+      return RunGuestSyscall___NR_munmap(arg_1, arg_2);
+    case 79:  // __NR_newfstatat
+      return RunGuestSyscall___NR_newfstatat(arg_1, arg_2, arg_3, arg_4);
+    case 56:  // __NR_openat
+      return RunGuestSyscall___NR_openat(arg_1, arg_2, arg_3, arg_4);
+    case 167:  // __NR_prctl
+      return RunGuestSyscall___NR_prctl(arg_1, arg_2, arg_3, arg_4, arg_5);
+    case 117:  // __NR_ptrace
+      return RunGuestSyscall___NR_ptrace(arg_1, arg_2, arg_3, arg_4);
+    case 78:  // __NR_readlinkat
+      return RunGuestSyscall___NR_readlinkat(arg_1, arg_2, arg_3, arg_4);
+    case 134:  // __NR_rt_sigaction
+      return RunGuestSyscall___NR_rt_sigaction(arg_1, arg_2, arg_3, arg_4);
+    case 139:  // __NR_rt_sigreturn
+      return RunGuestSyscall___NR_rt_sigreturn(arg_1);
+    case 132:  // __NR_sigaltstack
+      return RunGuestSyscall___NR_sigaltstack(arg_1, arg_2);
+    case 291:  // __NR_statx
+      return RunGuestSyscall___NR_statx(arg_1, arg_2, arg_3, arg_4, arg_5);
+    case 107:  // __NR_timer_create
+      return RunGuestSyscall___NR_timer_create(arg_1, arg_2, arg_3);
+    default:
+      return syscall(guest_nr, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
+  }
+}
 #else
 #error "Unsupported host arch"
 #endif

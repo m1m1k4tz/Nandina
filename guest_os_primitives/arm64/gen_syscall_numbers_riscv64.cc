@@ -1,0 +1,31 @@
+/*
+ * Copyright (C) 2026 Project Nandina
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "berberis/guest_os_primitives/gen_syscall_numbers.h"
+
+namespace berberis {
+
+// Both Linux arm64 and Linux riscv64 use the asm-generic syscall table, so
+// guest syscall numbers map 1:1 to host syscall numbers.
+int ToHostSyscallNumber(int nr) {
+  return nr;
+}
+
+int ToGuestSyscallNumber(int nr) {
+  return nr;
+}
+
+}  // namespace berberis

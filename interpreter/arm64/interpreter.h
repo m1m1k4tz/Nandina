@@ -10162,6 +10162,7 @@ class Interpreter {
   // libcall without -mcx16).  The Digitalis host is x86_64; the upstream ARM64
   // build does not link this file (interpreter.h is host-only).
   __uint128_t AtomicCASVal128(void* addr, __uint128_t expected, __uint128_t desired) {
+#if defined(__x86_64__)
     uint64_t exp_lo = static_cast<uint64_t>(expected);
     uint64_t exp_hi = static_cast<uint64_t>(expected >> 64);
     uint64_t new_lo = static_cast<uint64_t>(desired);
@@ -10176,6 +10177,16 @@ class Interpreter {
         : "b"(new_lo), "c"(new_hi)
         : "cc", "memory");
     return (static_cast<__uint128_t>(exp_hi) << 64) | exp_lo;
+#else
+    __uint128_t exp = expected;
+    __atomic_compare_exchange_n(static_cast<__uint128_t*>(addr),
+                                &exp,
+                                desired,
+                                false,
+                                __ATOMIC_SEQ_CST,
+                                __ATOMIC_SEQ_CST);
+    return exp;
+#endif
   }
 
   template <typename T>

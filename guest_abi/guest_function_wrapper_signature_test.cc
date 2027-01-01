@@ -15,6 +15,7 @@
  */
 
 #include <cstdint>
+#include <type_traits>
 
 #include "berberis/guest_abi/guest_function_wrapper_signature.h"
 
@@ -23,7 +24,7 @@ namespace berberis {
 namespace {
 
 static_assert('z' == kGuestFunctionWrapperSignatureChar<bool>);
-static_assert('b' == kGuestFunctionWrapperSignatureChar<char>);
+static_assert((std::is_signed_v<char> ? 'b' : 'z') == kGuestFunctionWrapperSignatureChar<char>);
 static_assert('s' == kGuestFunctionWrapperSignatureChar<int16_t>);
 static_assert('c' == kGuestFunctionWrapperSignatureChar<uint16_t>);
 static_assert('i' == kGuestFunctionWrapperSignatureChar<int>);

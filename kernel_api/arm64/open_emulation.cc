@@ -27,8 +27,8 @@
 
 namespace berberis {
 
-#if !defined(__x86_64__)
-#error Currently open flags conversion is only supported on x86_64
+#if !defined(__x86_64__) && !(defined(__riscv) && (__riscv_xlen == 64))
+#error Currently open flags conversion is only supported on x86_64 or riscv64
 #endif
 
 #if (O_LARGEFILE == 0)

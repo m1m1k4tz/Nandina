@@ -97,7 +97,7 @@ void ConvertHostSigactionToGuest(const HostStructSigaction* host_sa, Guest_sigac
         // endregion digitalis
       }
 #elif defined(__riscv)
-      LOG_ALWAYS_FATAL("Unimplemented for riscv64");
+      TRACE("Unrecognised riscv64 sa_restorer in host sigaction; tolerating");
 #elif defined(__aarch64__)
       LOG_ALWAYS_FATAL("Unimplemented for arm64");
 #else

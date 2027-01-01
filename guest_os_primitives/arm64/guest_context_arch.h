@@ -46,7 +46,8 @@ class GuestContext {
     memcpy(ctx_.uc_mcontext.regs, cpu->x, sizeof(ctx_.uc_mcontext.regs));
     ctx_.uc_mcontext.sp = cpu->sp;
     ctx_.uc_mcontext.pc = cpu->insn_addr;
-    ctx_.uc_mcontext.pstate = cpu->flags;
+    ctx_.uc_mcontext.pstate =
+        (ctx_.uc_mcontext.pstate & ~uint64_t{0xF0000000}) | FlagsToNzcv(cpu->flags);
 
     // Per the Linux arm64 ABI, FPSIMD state is delivered to the guest signal
     // handler as a chained _aarch64_ctx block at the start of
@@ -80,7 +81,7 @@ class GuestContext {
     memcpy(cpu->x, ctx_.uc_mcontext.regs, sizeof(ctx_.uc_mcontext.regs));
     cpu->sp = ctx_.uc_mcontext.sp;
     cpu->insn_addr = ctx_.uc_mcontext.pc;
-    cpu->flags = static_cast<uint16_t>(ctx_.uc_mcontext.pstate);
+    cpu->flags = NzcvToFlags(ctx_.uc_mcontext.pstate);
 
     // Restore FPSIMD from the chained block at the start of __reserved.
     // If the guest handler clobbered or unchained the FPSIMD context, the

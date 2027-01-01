@@ -24,7 +24,7 @@
 
 #include "berberis/base/checks.h"
 
-#if defined(__i386__) || defined(__x86_64__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__riscv)
 #include "berberis/program_runner/program_runner.h"
 #elif defined(__aarch64__)
 #include "berberis/guest_state/guest_state.h"
