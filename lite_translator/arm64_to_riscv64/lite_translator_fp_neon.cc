@@ -1541,16 +1541,7 @@ void LiteTranslator::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
     EmitInterpreterFallback(/*ends_region=*/false);
     return;
   }
-  freg_cache_.FlushAll();
-  vreg_cache_.InvalidateVtype();
-  if (args.rn < 32) {
-    vreg_cache_.FlushReg(args.rn);
-  }
-  if (args.rd < 32) {
-    vreg_cache_.FlushReg(args.rd);
-    vreg_cache_.InvalidateReg(args.rd);
-  }
-  // Accelerate DUP (general) and DUP (element) with RVV vmv.v.x / vrgather.vi!
+  // Accelerate DUP (general), DUP (element), and DUP (scalar) with RVV!
   uint8_t imm5 = args.imm5;
   if (imm5 == 0) {
     EmitInterpreterFallback(/*ends_region=*/false);
@@ -1561,6 +1552,49 @@ void LiteTranslator::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
     ++size;
   }
   uint8_t index = static_cast<uint8_t>(imm5 >> (size + 1));
+
+  // Fast-path for scalar MOV Dd, Vn.D[idx] / MOV Sd, Vn.S[idx]: extract straight
+  // into freg_cache_ without flushing the other 11 live scalar FP registers!
+  if (args.opcode == Decoder::AdvSimdCopyOpcode::kDupScalar && (size == 2 || size == 3) &&
+      index < (16u >> size) && freg_cache_.enabled()) {
+    const bool is_double = (size == 3);
+    const int vslot = (args.rn < 32) ? vreg_cache_.FindSlot(args.rn) : -1;
+    if (vslot >= 0) {
+      const uint8_t vl = is_double ? 2 : 4;
+      const Asm::Vsew sew = is_double ? Asm::Vsew::kE64 : Asm::Vsew::kE32;
+      const Asm::VRegister vn = Rv64VectorCache::SlotVReg(static_cast<size_t>(vslot));
+      vreg_cache_.EnsureVtype(vl, sew);
+      vreg_cache_.InvalidateReg(args.rd);
+      Asm::FpRegister fd = freg_cache_.AcquireForWrite(args.rd, is_double);
+      if (index == 0) {
+        as_.VfmvFS(fd, vn);
+      } else {
+        as_.VslidedownVI(as_.v1, vn, index);
+        as_.VfmvFS(fd, as_.v1);
+      }
+      return;
+    }
+    const int32_t src_off = SimdRegOffset(args.rn) + static_cast<int32_t>(index << size);
+    freg_cache_.FlushReg(args.rn);
+    vreg_cache_.InvalidateReg(args.rd);
+    Asm::FpRegister fd = freg_cache_.AcquireForWrite(args.rd, is_double);
+    if (is_double) {
+      as_.Fld(fd, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+    } else {
+      as_.Flw(fd, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+    }
+    return;
+  }
+
+  freg_cache_.FlushAll();
+  vreg_cache_.InvalidateVtype();
+  if (args.rn < 32) {
+    vreg_cache_.FlushReg(args.rn);
+  }
+  if (args.rd < 32) {
+    vreg_cache_.FlushReg(args.rd);
+    vreg_cache_.InvalidateReg(args.rd);
+  }
 
   if (args.opcode == Decoder::AdvSimdCopyOpcode::kDupGeneral && size <= 3) {
     if (!EmitNeonVsetivli(&vreg_cache_, size, args.q)) {
