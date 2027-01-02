@@ -848,11 +848,14 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
     vreg_cache_.FlushReg(args.rm);
   }
   vreg_cache_.InvalidateReg(args.rd);
-  auto* resume = as_.MakeLabel();
-  auto* slow = AddDeferredFallback(resume);
-  EmitGuardDefaultFpcr(slow);
-
   const bool strict_nan = StrictFpNanGuardsEnabled();
+  Asm::Label* resume = nullptr;
+  Asm::Label* slow = nullptr;
+  if (strict_nan || !fpcr_zero_verified_) {
+    resume = as_.MakeLabel();
+    slow = AddDeferredFallback(resume);
+    EmitGuardDefaultFpcr(slow);
+  }
   const bool direct_fd =
       use_fcache && (!strict_nan || (args.rd != args.rn && args.rd != args.rm));
   const Asm::FpRegister fout = direct_fd ? fd : kFpTmp2;
@@ -930,7 +933,9 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
       EmitStoreScalarF32(&as_, args.rd, kFpTmp2);
     }
   }
-  as_.Bind(resume);
+  if (resume != nullptr) {
+    as_.Bind(resume);
+  }
 }
 
 void LiteTranslator::FpDataProc3(uint8_t rd,
@@ -984,11 +989,14 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
     vreg_cache_.FlushReg(ra);
   }
   vreg_cache_.InvalidateReg(rd);
-  auto* resume = as_.MakeLabel();
-  auto* slow = AddDeferredFallback(resume);
-  EmitGuardDefaultFpcr(slow);
-
   const bool strict_nan = StrictFpNanGuardsEnabled();
+  Asm::Label* resume = nullptr;
+  Asm::Label* slow = nullptr;
+  if (strict_nan || !fpcr_zero_verified_) {
+    resume = as_.MakeLabel();
+    slow = AddDeferredFallback(resume);
+    EmitGuardDefaultFpcr(slow);
+  }
   const bool direct_fd =
       use_fcache && (!strict_nan || (rd != rn && rd != rm && rd != ra));
   const Asm::FpRegister fout = direct_fd ? fd : kFpTmp3;
@@ -1053,7 +1061,9 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
       EmitStoreScalarF32(&as_, rd, kFpTmp3);
     }
   }
-  as_.Bind(resume);
+  if (resume != nullptr) {
+    as_.Bind(resume);
+  }
 }
 
 void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
@@ -1540,16 +1550,20 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         vd_cached = vreg_cache_.ReserveForWrite128(args.rd, lane_size, args.rn, args.rm);
       }
     }
-    auto* resume = as_.MakeLabel();
-    auto* slow = AddDeferredFallback(resume);
-    EmitGuardDefaultFpcr(slow);
+    const bool strict_nan = StrictFpNanGuardsEnabled();
+    Asm::Label* resume = nullptr;
+    Asm::Label* slow = nullptr;
+    if (strict_nan || !fpcr_zero_verified_) {
+      resume = as_.MakeLabel();
+      slow = AddDeferredFallback(resume);
+      EmitGuardDefaultFpcr(slow);
+    }
 
     if (!use_cache) {
       EmitLoadVReg(&as_, as_.v1, args.rn, lane_size);
       EmitLoadVReg(&as_, as_.v2, args.rm, lane_size);
     }
 
-    const bool strict_nan = StrictFpNanGuardsEnabled();
     const bool direct_vd =
         use_cache && (args.opcode != Op::kFmlaV && args.opcode != Op::kFmlsV) &&
         (!strict_nan || (args.rd != args.rn && args.rd != args.rm));
@@ -1614,7 +1628,9 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
     } else {
       EmitStoreVReg(&as_, as_.v3, args.rd, lane_size, args.q);
     }
-    as_.Bind(resume);
+    if (resume != nullptr) {
+      as_.Bind(resume);
+    }
     return;
   }
 
@@ -2641,9 +2657,14 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
     }
   }
 
-  auto* resume = as_.MakeLabel();
-  auto* slow = AddDeferredFallback(resume);
-  EmitGuardDefaultFpcr(slow);
+  const bool strict_nan = StrictFpNanGuardsEnabled();
+  Asm::Label* resume = nullptr;
+  Asm::Label* slow = nullptr;
+  if (strict_nan || !fpcr_zero_verified_) {
+    resume = as_.MakeLabel();
+    slow = AddDeferredFallback(resume);
+    EmitGuardDefaultFpcr(slow);
+  }
 
   if (!scalar_fp_from_cache) {
     const int32_t elem_off = SimdRegOffset(args.rm) + static_cast<int32_t>(args.index << lane_size);
@@ -2657,7 +2678,6 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
     EmitLoadVReg(&as_, as_.v1, args.rn, lane_size);
   }
 
-  const bool strict_nan = StrictFpNanGuardsEnabled();
   const bool direct_vd =
       use_cache && args.opcode == Op::kFmul &&
       (!strict_nan || (args.rd != args.rn && (scalar_fp_from_cache || args.rd != args.rm)));
@@ -2714,7 +2734,9 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
   } else {
     EmitStoreVReg(&as_, as_.v3, args.rd, lane_size, args.q);
   }
-  as_.Bind(resume);
+  if (resume != nullptr) {
+    as_.Bind(resume);
+  }
 }
 void LiteTranslator::AdvSimdScalarXIndexedElement(const Decoder::AdvSimdScalarXIdxArgs&) {
   EmitInterpreterFallback(/*ends_region=*/false);
