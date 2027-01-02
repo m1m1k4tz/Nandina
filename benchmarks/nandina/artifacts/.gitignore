@@ -1,0 +1,3 @@
+# Ignore generated APKs, ROMs, CSVs, MP4s, and simpleperf outputs
+*
+!.gitignore
