@@ -52,7 +52,6 @@ cc_library_static {
         "config_globals.cc",
         "exec_region.cc",
         "format_buffer.cc",
-        "host_rva23_caps.cc",
         "large_mmap.cc",
         "maps_snapshot.cc",
         "mapped_file_fragment.cc",

@@ -723,6 +723,7 @@ cc_library_shared {
         riscv64: {
             static_libs: [
                 "libberberis_code_gen_lib_arm64",
+                "libberberis_device_arch_info_riscv64",
                 "libberberis_guest_abi_arm64",
                 "libberberis_interpreter_arm64",
                 "libberberis_intrinsics_arm64",
@@ -834,6 +835,7 @@ cc_library_shared {
             enabled: true,
             static_libs: [
                 "libberberis_code_gen_lib_arm64",
+                "libberberis_device_arch_info_riscv64",
                 "libberberis_guest_abi_arm64",
                 "libberberis_interpreter_arm64",
                 "libberberis_lite_translator_arm64_to_riscv64",

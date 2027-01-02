@@ -28,6 +28,17 @@
 
 namespace berberis {
 
+#if defined(__riscv) && (__riscv_xlen == 64)
+// Per-thread lightweight return prediction pair stack for RV64 shadow BL/RET.
+struct Rv64ShadowRetEntry {
+  uint64_t expected_guest_lr;
+  uint64_t host_ret_addr;
+};
+
+inline constexpr size_t kRv64ShadowRetStackSize = 16;
+inline constexpr size_t kRv64ShadowRetStackMask = kRv64ShadowRetStackSize - 1;
+#endif
+
 // Guest CPU state + interface to access guest memory.
 struct ThreadState {
   CPUState cpu;
@@ -59,7 +70,21 @@ struct ThreadState {
 
   // Point to the guest thread memory start position.
   void* thread_state_storage;
+
+#if defined(__riscv) && (__riscv_xlen == 64)
+  // Shadow BL/RET return prediction stack (circular buffer of 16 pairs).
+  uint64_t shadow_ret_top;
+  uint64_t shadow_ret_epoch;
+  Rv64ShadowRetEntry shadow_ret_stack[kRv64ShadowRetStackSize];
+#endif
 };
+
+#if defined(__riscv) && (__riscv_xlen == 64)
+static_assert(offsetof(ThreadState, shadow_ret_top) <= 2040,
+              "shadow_ret_top must be reachable via RV64 12-bit signed displacement from fp");
+static_assert(offsetof(ThreadState, shadow_ret_stack) <= 2040,
+              "shadow_ret_stack base must be reachable via RV64 12-bit signed addi from fp");
+#endif
 
 inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
 inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
@@ -146,6 +171,99 @@ static_assert(FlagsToNzcv(kFlagCMask) == 0x2000'0000u && NzcvToFlags(0x2000'0000
 static_assert(kFlagNMask == CPUState::kFlagNegative && kFlagZMask == CPUState::kFlagZero &&
               kFlagCMask == CPUState::kFlagCarry && kFlagVMask == CPUState::kFlagOverflow);
 #endif
+
+// Register-held deferred ("lazy") NZCV state for the RV64 lite translator.
+// Inside translated RV64 traces, three dedicated callee-saved registers hold:
+//   s8 (x24)  : Rv64LazyFlagOp tag (0 = kNone / already materialized in cpu.flags)
+//   s9 (x25)  : lazy_lhs (or logical result for kLogic64 / kLogic32)
+//   s10 (x26) : lazy_rhs (0 for kLogic64 / kLogic32)
+// Synchronous trap handlers in guest_os_primitives reconstruct exact canonical
+// cpu.flags (and thus PSTATE.NZCV) from (s8, s9, s10) when s8 != 0.
+enum class Rv64LazyFlagOp : uint8_t {
+  kNone = 0,
+  kAdd64 = 1,
+  kAdd32 = 2,
+  kSub64 = 3,
+  kSub32 = 4,
+  kLogic64 = 5,
+  kLogic32 = 6,
+};
+
+inline constexpr uint8_t kRv64LazyFlagOpRegIdx = 24;   // s8 / x24
+inline constexpr uint8_t kRv64LazyFlagLhsRegIdx = 25;  // s9 / x25
+inline constexpr uint8_t kRv64LazyFlagRhsRegIdx = 26;  // s10 / x26
+
+constexpr bool IsValidRv64LazyFlagOp(uint64_t raw_op) {
+  return raw_op >= static_cast<uint64_t>(Rv64LazyFlagOp::kAdd64) &&
+         raw_op <= static_cast<uint64_t>(Rv64LazyFlagOp::kLogic32);
+}
+
+constexpr uint16_t ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp op,
+                                                     uint64_t lhs,
+                                                     uint64_t rhs) {
+  switch (op) {
+    case Rv64LazyFlagOp::kAdd64: {
+      uint64_t res = lhs + rhs;
+      uint16_t n = (res >> 63) ? kFlagNMask : 0;
+      uint16_t z = (res == 0) ? kFlagZMask : 0;
+      uint16_t c = (res < lhs) ? kFlagCMask : 0;
+      uint16_t v = (((lhs ^ res) & (rhs ^ res)) >> 63) ? kFlagVMask : 0;
+      return static_cast<uint16_t>(n | z | c | v);
+    }
+    case Rv64LazyFlagOp::kAdd32: {
+      uint32_t l = static_cast<uint32_t>(lhs);
+      uint32_t r = static_cast<uint32_t>(rhs);
+      uint32_t res = l + r;
+      uint16_t n = (res >> 31) ? kFlagNMask : 0;
+      uint16_t z = (res == 0) ? kFlagZMask : 0;
+      uint16_t c = (res < l) ? kFlagCMask : 0;
+      uint16_t v = (((l ^ res) & (r ^ res)) >> 31) ? kFlagVMask : 0;
+      return static_cast<uint16_t>(n | z | c | v);
+    }
+    case Rv64LazyFlagOp::kSub64: {
+      uint64_t res = lhs - rhs;
+      uint16_t n = (res >> 63) ? kFlagNMask : 0;
+      uint16_t z = (res == 0) ? kFlagZMask : 0;
+      uint16_t c = (lhs >= rhs) ? kFlagCMask : 0;
+      uint16_t v = (((lhs ^ rhs) & (lhs ^ res)) >> 63) ? kFlagVMask : 0;
+      return static_cast<uint16_t>(n | z | c | v);
+    }
+    case Rv64LazyFlagOp::kSub32: {
+      uint32_t l = static_cast<uint32_t>(lhs);
+      uint32_t r = static_cast<uint32_t>(rhs);
+      uint32_t res = l - r;
+      uint16_t n = (res >> 31) ? kFlagNMask : 0;
+      uint16_t z = (res == 0) ? kFlagZMask : 0;
+      uint16_t c = (l >= r) ? kFlagCMask : 0;
+      uint16_t v = (((l ^ r) & (l ^ res)) >> 31) ? kFlagVMask : 0;
+      return static_cast<uint16_t>(n | z | c | v);
+    }
+    case Rv64LazyFlagOp::kLogic64: {
+      uint16_t n = (lhs >> 63) ? kFlagNMask : 0;
+      uint16_t z = (lhs == 0) ? kFlagZMask : 0;
+      return static_cast<uint16_t>(n | z);
+    }
+    case Rv64LazyFlagOp::kLogic32: {
+      uint32_t res = static_cast<uint32_t>(lhs);
+      uint16_t n = (res >> 31) ? kFlagNMask : 0;
+      uint16_t z = (res == 0) ? kFlagZMask : 0;
+      return static_cast<uint16_t>(n | z);
+    }
+    case Rv64LazyFlagOp::kNone:
+      break;
+  }
+  return 0;
+}
+
+static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kSub64, 5, 5) ==
+              (kFlagZMask | kFlagCMask));
+static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kSub64, 0, 1) == kFlagNMask);
+static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kSub64,
+                                                0x8000'0000'0000'0000ULL,
+                                                1) == (kFlagCMask | kFlagVMask));
+static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kAdd32,
+                                                0x7fff'ffffULL,
+                                                1) == (kFlagNMask | kFlagVMask));
 
 }  // namespace berberis
 

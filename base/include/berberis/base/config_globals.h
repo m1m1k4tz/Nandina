@@ -85,10 +85,16 @@ enum ConfigFlag {
   // real bionic host.
   kGlibcHostThreadIdHandoff,
   // endregion
+  // Allow cross-exit dead-flag elision (e.g. caller-saved NZCV across BL/BLR/RET
+  // and bounded lookahead across direct branches/fallthroughs). Off by default
+  // for strict ABI/signal safety at unlinked exits.
+  kAggressiveFlagElision,
   kNumConfigFlags
 };
 
 [[nodiscard]] bool IsConfigFlagSet(ConfigFlag flag);
+[[nodiscard]] bool IsAggressiveFlagElisionEnabled();
+[[nodiscard]] uint32_t GetBigBlockMaxInsns();
 
 }  // namespace berberis
 

@@ -35,6 +35,9 @@
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/guest_os_primitives/speculative_smc.h"
+#endif
 #include "berberis/guest_os_primitives/syscall_numbers.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
@@ -138,6 +141,59 @@ void SetHostRegIP(ucontext_t* ucontext, uintptr_t addr) {
 #endif
 }
 
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+// Reconstruct exact canonical cpu.flags (and thus PSTATE.NZCV) from live
+// register-held deferred ("lazy") flag state (s8=op, s9=lhs, s10=rhs) when a
+// synchronous trap occurs inside generated RV64 code.
+void ReconstructLazyNzcvFromHostUcontext(ucontext_t* ucontext, ThreadState* state) {
+  if (!ucontext || !state || GetResidence(*state) != kInsideGeneratedCode) {
+    return;
+  }
+  uint64_t raw_op = ucontext->uc_mcontext.__gregs[kRv64LazyFlagOpRegIdx];
+  if (!IsValidRv64LazyFlagOp(raw_op)) {
+    return;
+  }
+  uint64_t lhs = ucontext->uc_mcontext.__gregs[kRv64LazyFlagLhsRegIdx];
+  uint64_t rhs = ucontext->uc_mcontext.__gregs[kRv64LazyFlagRhsRegIdx];
+  state->cpu.flags =
+      ReconstructFlagsFromRv64LazyState(static_cast<Rv64LazyFlagOp>(raw_op), lhs, rhs);
+  // Clear s8 in host ucontext so the recovery stub does not re-materialize.
+  ucontext->uc_mcontext.__gregs[kRv64LazyFlagOpRegIdx] = 0;
+}
+
+// Intercepts write faults on speculatively write-protected translated guest
+// code pages. Returns true if the fault was a speculative SMC trap and has
+// been handled (restoring host write permission + scheduling deopt/invalidation).
+bool TryHandleSpeculativeSmcFault(int sig,
+                                  siginfo_t* info,
+                                  ucontext_t* ucontext,
+                                  GuestThread* thread) {
+  if ((sig != SIGSEGV && sig != SIGBUS) || !info || info->si_addr == nullptr) {
+    return false;
+  }
+  auto* smc = SpeculativeSmcTracker::GetInstance();
+  GuestAddr fault_page = 0;
+  if (!smc->TryHandleSmcWriteFaultInSignal(ToGuestAddr(info->si_addr), &fault_page)) {
+    return false;
+  }
+  if (thread && thread->state() && GetResidence(*thread->state()) == kInsideGeneratedCode) {
+    uintptr_t fault_pc = GetHostRegIP(ucontext);
+    uintptr_t recovery_addr = FindRecoveryCode(fault_pc, thread->state());
+    if (recovery_addr) {
+      ReconstructLazyNzcvFromHostUcontext(ucontext, thread->state());
+      SpeculativeSmcTracker::RecordPendingThreadDeopt(thread->state(), fault_page);
+      SetHostRegIP(ucontext, recovery_addr);
+      return true;
+    }
+  }
+  // Fault occurred outside generated code (e.g. Tier-0 interpreter or host write).
+  // Host write permission is already restored; schedule deferred invalidation
+  // and let the faulting store instruction retry cleanly.
+  smc->RecordGlobalPendingInvalidation(fault_page);
+  return true;
+}
+#endif
+
 // region digitalis - nested-signal recursion depth tracking
 // Thread-local count of how many HandleHostSignal frames are active on this
 // thread right now. depth > 1 means a nested signal arrived while we were
@@ -162,6 +218,16 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
 
   bool attached;
   GuestThread* thread = AttachCurrentThread(false, &attached);
+
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (TryHandleSpeculativeSmcFault(sig, info, ucontext, thread)) {
+    if (attached) {
+      DetachCurrentThread();
+    }
+    --g_handle_host_signal_depth;
+    return;
+  }
+#endif
 
   // If pending signals are enabled, just add this signal to currently pending.
   // If pending signals are disabled, run handlers for currently pending signals
@@ -200,6 +266,9 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
             " Other registers may be stale.");
       }
       SetHostRegIP(ucontext, recovery_addr);
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      ReconstructLazyNzcvFromHostUcontext(ucontext, thread->state());
+#endif
       TRACE("guest signal handler suspended, run recovery for host pc %p at host pc %p",
             bit_cast<void*>(addr),
             bit_cast<void*>(recovery_addr));
@@ -278,6 +347,9 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
       // Translated code should be arranged to continue till
       // the next pending signals check unless it's fatal.
       if (IsPendingSignalWithoutRecoveryCodeFatal(info)) {
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+        ReconstructLazyNzcvFromHostUcontext(ucontext, thread->state());
+#endif
         // region digitalis - log fatal no-recovery host signals to logcat.
         // Promoted from TRACE-only (visible only when berberis.tracing is set)
         // to __android_log_print so the diagnostic is captured unconditionally.
@@ -590,10 +662,18 @@ void HandleFaultForRecovery(int sig, siginfo_t* info, void* context) {
   uintptr_t fault_pc = GetHostRegIP(ucontext);
 
   GuestThread* thread = GetCurrentGuestThread();
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (TryHandleSpeculativeSmcFault(sig, info, ucontext, thread)) {
+    return;
+  }
+#endif
   if (thread) {
     uintptr_t recovery = FindRecoveryCode(fault_pc, thread->state());
     if (recovery) {
       SetHostRegIP(ucontext, recovery);
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+      ReconstructLazyNzcvFromHostUcontext(ucontext, thread->state());
+#endif
 
       // Queue the signal for guest delivery. On real hardware, a SIGSEGV
       // during guest execution would be delivered to the guest's signal handler.

@@ -21,6 +21,7 @@
 
 #include "berberis/assembler/riscv.h"
 #include "berberis/device_arch_info/common/device_arch_info.h"
+#include "berberis/device_arch_info/riscv64/capabilities.h"
 
 namespace berberis {
 
@@ -75,6 +76,29 @@ class UImm {
  public:
   using Type = riscv::UImmediate;
 };
+
+// Tag classes for compile-time instruction capability restrictions (matching x86_64).
+class HasV;
+class HasZba;
+class HasZbb;
+class HasZbs;
+class HasZicond;
+class HasZicclsm;
+class HasZicbom;
+class HasZicbop;
+class HasZfa;
+class HasZalasr;
+class HasZacas;
+class HasZabha;
+class HasZvbb;
+class HasZvkn;
+class HasZvkned;
+class HasZvknhb;
+class HasZvbc;
+class HasSsdtso;
+class HasZicfilp;
+class HasZicfiss;
+class HasSupm;
 
 #include "berberis/device_arch_info/riscv64/machine_reg_class-inl.h"
 

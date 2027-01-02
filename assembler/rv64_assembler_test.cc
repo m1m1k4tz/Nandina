@@ -268,6 +268,30 @@ TEST(Rv64AssemblerTest, ExecuteLiBoundaryImmediates) {
   }
 }
 
+TEST(Rv64AssemblerTest, EncodeAndExecuteZicfilpLpad) {
+  MachineCode mc;
+  rv64::Assembler as(&mc);
+  as.Lpad(0);
+  as.Lpad(0x12345u);
+  as.Li(as.a0, 42);
+  as.Ret();
+  as.Finalize();
+
+  ASSERT_GE(mc.install_size(), 12u);
+  uint32_t w0 = 0;
+  uint32_t w1 = 0;
+  std::memcpy(&w0, mc.code_data(), sizeof(w0));
+  std::memcpy(&w1, mc.code_data() + 4, sizeof(w1));
+  EXPECT_EQ(w0, 0x0000'0017u);  // auipc x0, 0 (lpad 0)
+  EXPECT_EQ(w1, 0x1234'5017u);  // auipc x0, 0x12345 (lpad 0x12345)
+
+  // lpad (auipc x0, imm) is a HINT/NOP on non-Zicfilp cores and executes cleanly.
+  auto code = GetDefaultCodePoolInstance()->Add(&mc);
+  using Fn = int64_t (*)();
+  auto fn = reinterpret_cast<Fn>(code);
+  EXPECT_EQ(fn(), 42);
+}
+
 #endif  // defined(__riscv)
 
 }  // namespace

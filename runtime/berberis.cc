@@ -21,6 +21,9 @@
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime/init_guest_arch.h"
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime/tier2_worker.h"
+#endif
 #include "berberis/runtime/translator.h"
 #include "berberis/runtime_primitives/crash_reporter.h"
 #include "berberis/runtime_primitives/guest_function_wrapper_impl.h"
@@ -57,6 +60,9 @@ void InitBerberis() {
 }
 
 void PreZygoteForkUnsafe() {
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  Tier2Worker::GetInstance()->PreZygoteForkUnsafe();
+#endif
   TranslationCache::GetInstance()->PreZygoteForkUnsafe();
 }
 

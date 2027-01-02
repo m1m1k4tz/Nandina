@@ -141,6 +141,19 @@ class TranslationCache {
                               GuestCodeEntry::Kind kind,
                               HostCodePiece code);
 
+  // Atomically publishes an asynchronously compiled Tier-2 (kHeavyOptimized)
+  // translation for `pc` using `std::memory_order_release`, without stalling
+  // concurrent guest threads on `kEntryTranslating`. Returns false if `pc` was
+  // invalidated (epoch mismatch) or is no longer `kLiteTranslated`.
+  bool PublishGearUpTranslation(GuestAddr pc,
+                                uint32_t guest_size,
+                                HostCodePiece code,
+                                uint64_t expected_invalidation_epoch);
+
+  [[nodiscard]] uint64_t GetInvalidationEpoch() const {
+    return invalidation_epoch_.load(std::memory_order_acquire);
+  }
+
   // ATTENTION: interpreter doesn't handle code that is being wrapped!
   [[nodiscard]] GuestCodeEntry* AddAndLockForWrapping(GuestAddr pc);
 
@@ -225,6 +238,9 @@ class TranslationCache {
   // Wrapped entries do not update it, so if we only have wrapped the size
   // should be 1 at least. This is practically only important for tests.
   size_t max_guest_size_{1};
+
+  // Monotonic epoch bumped on InvalidateGuestRange to guard async Tier-2 publishes.
+  std::atomic<uint64_t> invalidation_epoch_{0};
 };
 
 }  // namespace berberis

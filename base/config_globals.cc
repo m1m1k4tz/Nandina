@@ -169,6 +169,8 @@ std::string ToString(ConfigFlag flag) {
     case kGlibcHostThreadIdHandoff:
       return "glibc-host-thread-id-handoff";
     // endregion
+    case kAggressiveFlagElision:
+      return "aggressive-flag-elision";
     case kNumConfigFlags:
       break;
   }
@@ -248,6 +250,28 @@ uintptr_t GetEntryPointOverride() {
 bool IsConfigFlagSet(ConfigFlag flag) {
   static auto flags_set = MakeConfigFlagsSet();
   return flags_set.test(flag);
+}
+
+bool IsAggressiveFlagElisionEnabled() {
+  if (const char* env = getenv("NANDINA_AGGRESSIVE_FLAG_ELISION"); env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+           std::strcmp(env, "on") == 0;
+  }
+  return IsConfigFlagSet(kAggressiveFlagElision);
+}
+
+uint32_t GetBigBlockMaxInsns() {
+  constexpr uint32_t kDefaultMaxInsns = 64;
+  constexpr uint32_t kHardMaxInsns = 256;
+  if (const char* env = getenv("NANDINA_BIGBLOCK_MAX_INSNS"); env != nullptr && env[0] != '\0') {
+    char* end_ptr = nullptr;
+    errno = 0;
+    unsigned long val = strtoul(env, &end_ptr, 10);
+    if (errno == 0 && end_ptr != env && *end_ptr == '\0' && val >= 1) {
+      return static_cast<uint32_t>(val > kHardMaxInsns ? kHardMaxInsns : val);
+    }
+  }
+  return kDefaultMaxInsns;
 }
 
 }  // namespace berberis

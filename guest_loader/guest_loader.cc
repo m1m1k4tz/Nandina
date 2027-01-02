@@ -49,6 +49,9 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/kernel_api/sys_mman_emulation.h"
 #include "berberis/proxy_loader/proxy_loader.h"
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime/elf_signature_scanner.h"
+#endif
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"  // MakeTrampolineCallable
 #include "berberis/runtime_primitives/runtime_library.h"             // ExecuteGuestCall
 #include "berberis/runtime_primitives/virtual_guest_call_frame.h"
@@ -600,6 +603,26 @@ GuestLoader* GuestLoader::CreateInstance(const char* main_executable_path,
   }
 
   g_guest_loader_instance = instance.release();
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (auto* loader = g_guest_loader_instance.load()) {
+    const auto& exe = loader->executable_elf_file_;
+    if (exe.is_loaded() && exe.phdr_table() != nullptr) {
+      const ElfPhdr* phdrs = exe.phdr_table();
+      const size_t phnum = exe.phdr_count();
+      const ElfAddr bias = exe.load_bias();
+      auto* scanner = ElfSignatureScanner::GetInstance();
+      for (size_t i = 0; i < phnum; ++i) {
+        if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_X) != 0 &&
+            phdrs[i].p_filesz >= sizeof(uint32_t)) {
+          scanner->ScanExecutableRange(
+              static_cast<GuestAddr>(bias + phdrs[i].p_vaddr),
+              static_cast<size_t>(phdrs[i].p_filesz),
+              /*install_hooks=*/true);
+        }
+      }
+    }
+  }
+#endif
   return g_guest_loader_instance.load();
 }
 

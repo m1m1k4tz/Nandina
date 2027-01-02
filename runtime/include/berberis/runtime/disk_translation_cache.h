@@ -41,7 +41,7 @@ namespace berberis {
 // payload checksum and live guest-byte hash before hydration.
 class DiskTranslationCache {
  public:
-  static constexpr uint32_t kNandinaDiskCacheAbiVersion = 0x00030001u;
+  static constexpr uint32_t kNandinaDiskCacheAbiVersion = 0x00030002u;
 
   struct Stats {
     uint64_t hits = 0;
@@ -49,22 +49,35 @@ class DiskTranslationCache {
     uint64_t stores = 0;
     uint64_t rejections = 0;
     uint64_t invalidations = 0;
+    uint64_t tier2_hits = 0;
+    uint64_t tier2_stores = 0;
   };
 
   static DiskTranslationCache* GetInstance();
+
+  // Extracts ELF64 PT_NOTE NT_GNU_BUILD_ID bytes from `path` if present.
+  static bool TryReadElfBuildId(const std::string& path, std::vector<uint8_t>* out_build_id);
 
   bool IsEnabled() const;
   std::string CacheDir() const;
 
   // Attempt to load and relocate a cached RV64 translation for `start_pc`.
-  // Returns true on verified cache hit with `out_mc` ready for
-  // CodePool::Add(&out_mc) (which writes to exec_region + __riscv_flush_icache)
-  // and `*out_guest_size` set to the covered guest region size in bytes.
+  // Prefers pre-optimized Tier-2 PGO entries at startup when available,
+  // falling back to Tier-1 entries. Sets `*out_is_tier2` when non-null.
   bool TryLoad(GuestAddr start_pc,
                bool enable_reg_mapping,
                bool allow_dispatch,
                MachineCode* out_mc,
-               uint32_t* out_guest_size);
+               uint32_t* out_guest_size,
+               bool* out_is_tier2 = nullptr);
+
+  // Attempt to load a specific tier (`is_tier2 = true` for Tier-2 PGO, `false` for Tier-1).
+  bool TryLoadTier(GuestAddr start_pc,
+                   bool enable_reg_mapping,
+                   bool allow_dispatch,
+                   bool is_tier2,
+                   MachineCode* out_mc,
+                   uint32_t* out_guest_size);
 
   // Atomically serialize and store a disk-cacheable RV64 translation for
   // `[start_pc, start_pc + guest_size)`.
@@ -72,7 +85,8 @@ class DiskTranslationCache {
              uint32_t guest_size,
              bool enable_reg_mapping,
              bool allow_dispatch,
-             const MachineCode& mc);
+             const MachineCode& mc,
+             bool is_tier2 = false);
 
   // Invalidate any cached disk entries overlapping `[start, end)` (called on
   // IC IVAU / mprotect SMC invalidation).
@@ -82,7 +96,8 @@ class DiskTranslationCache {
   // current environment configuration (primarily for diagnostics and tests).
   std::string ComputeEntryPathForTesting(GuestAddr start_pc,
                                          bool enable_reg_mapping,
-                                         bool allow_dispatch);
+                                         bool allow_dispatch,
+                                         bool is_tier2 = false);
 
   Stats GetStats() const;
   void ResetStatsForTesting();
@@ -119,7 +134,8 @@ class DiskTranslationCache {
   uint64_t ComputeFileModuleHashLocked(const std::string& path);
   CacheKey BuildCacheKeyLocked(GuestAddr start_pc,
                                bool enable_reg_mapping,
-                               bool allow_dispatch);
+                               bool allow_dispatch,
+                               bool is_tier2);
   std::string BuildEntryPathLocked(const CacheKey& key) const;
   void TrackEntryLocked(GuestAddr start_pc, uint32_t guest_size, const std::string& path);
 
@@ -137,6 +153,8 @@ class DiskTranslationCache {
   std::atomic<uint64_t> stores_{0};
   std::atomic<uint64_t> rejections_{0};
   std::atomic<uint64_t> invalidations_{0};
+  std::atomic<uint64_t> tier2_hits_{0};
+  std::atomic<uint64_t> tier2_stores_{0};
 };
 
 }  // namespace berberis

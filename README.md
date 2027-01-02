@@ -3,7 +3,7 @@
 [![RISC-V64 CI](https://github.com/m1m1k4tz/Nandina/actions/workflows/ci-riscv64.yml/badge.svg)](https://github.com/m1m1k4tz/Nandina/actions/workflows/ci-riscv64.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**ARM64 (`arm64-v8a`) → RISC-V64 (`rv64gcv_zba_zbb` + runtime RVA23 & Vector Crypto fast-paths) Android NativeBridge and single-pass DynaRec (`v0.3.0`).**
+**ARM64 (`arm64-v8a`) → RISC-V64 (`rv64gcv_zba_zbb` + runtime RVA23, Vector Crypto, `Ssdtso`, `Zicfilp`, and VLA RVV 1.0 fast-paths) Android NativeBridge and multi-tier DynaRec (`v0.4.0`).**
 
 Project Nandina enables unmodified 64-bit ARM (`arm64-v8a`) Android applications, dynamic JNI `.so` libraries, embedded ARM64 JITs (V8/WebView, Hermes, LuaJIT, Mono, Flutter), and static or dynamic Linux `aarch64-linux-gnu` ELF executables (`PT_INTERP`) to run on 64-bit RISC-V (`riscv64`) Android devices and Linux hosts. Forked from Digitalis / AOSP Berberis (`android16`), Nandina is licensed under **Apache-2.0** with zero GPL/LGPL dependencies.
 
@@ -18,8 +18,10 @@ Nandina pairs a bit-exact Tier-0 C++ ARM64 interpreter with a single-pass RV64GC
 | **A64 Decoder & Semantics** | `decoder/` | Shared 32-bit ARM64 decoder driving `SemanticsPlayer<Visitor>` across both execution tiers. |
 | **Tier-0 C++ Interpreter** | `interpreter/arm64/` | Full ARM64 reference interpreter with RV64 `frm`/`fflags` FPCR/FPSR synchronization and fault-recovery tables (`faulty_memory_accesses_riscv64.cc`). |
 | **RV64GCV Assembler** | `assembler/` | JSON-driven (`gen_asm.py`) `berberis::rv64i::Assembler` covering RV64GC, `Zba`, `Zbb`, `LR`/`SC`/`AMO*`, `fence`/`fence.i`, RVV 1.0, RVA23 (`Zicond`, `Zfa`, `Zvbb`, `Zalasr`), and Vector Crypto (`Zvkned`, `Zvknhb`, `Zvbc`), verified against `llvm-mc` and ratified encodings. |
-| **Single-Pass DynaRec** | `lite_translator/arm64_to_riscv64/` | Direct A64 → RV64GCV single-pass translator for scalar ALU, branches, loads/stores, atomics, FP, NEON (RVV 1.0 + scalar/SWAR fallback), and ARMv8 Crypto (`AESE`/`AESD`/`AESMC`/`AESIMC`, `PMULL`/`PMULL2`, `SHA256*`, `SHA1*`) with runtime-probed **RVA23 & Vector Crypto fast-paths** (`HostRva23Caps`: `Zicond`, `Zfa`, `Zvbb`, `Zalasr`, `Zvkned`, `Zvknhb`, `Zvbc`), compiled C++ crypto intrinsic thunks (zero `InterpretInsn` bailouts), and embedded-JIT **`IC IVAU` / `IC IALLU` / `ISB`** self-modifying code handling. |
-| **Translation Cache & Persistent Disk Cache** | `runtime_primitives/`, `code_gen_lib/all_to_riscv64/`, `runtime/` | Two-level atomic `TranslationCache` (`kInterpreted` → `kLiteTranslated`), symbolic-relocation **persistent on-disk JIT cache** (`runtime/disk_translation_cache.{h,cc}`, enabled via `NANDINA_CACHE_DIR`, verified with 64-bit FNV-1a checksums and atomic `rename()`, invalidated on `IC IVAU`/`mprotect`), direct/indirect dispatch chaining, pending-signal checks at region exits, `__riscv_flush_icache` coherency, and `WrapGuestFunction` RV64 trampoline stubs. |
+| **Runtime Capability Gating** | `device_arch_info/riscv64/` | Standardized `device_arch_info::Riscv64Capabilities` runtime probing via Linux `riscv_hwprobe`, `AT_HWCAP`, `vlenb`, and `prctl(PR_GET_MEMORY_CONSISTENCY_MODEL)` with deterministic env/property overrides for `V` (`vlen_bits` 128/256/512), `Zba`/`Zbb`/`Zbs`, `Zicond`, `Zicclsm`, `Zicbom`/`Zicbop`, `Zfa`, `Zalasr`, `Zacas`/`Zabha`, `Zvbb`/`Zvkb`/`Zvkt`/`Zvkned`/`Zvknhb`/`Zvbc`/`Zvkn`, `Ztso`/`Ssdtso`, `Zicfilp`/`Zicfiss`, and `Supm`. Every extension optimization gates strictly on `device_arch_info` with baseline RV64GC+V fallbacks. |
+| **Single-Pass DynaRec & Tier-2 Optimizer** | `lite_translator/arm64_to_riscv64/`, `runtime/arm64/tier2_worker.cc` | Direct A64 → RV64GCV single-pass translator with **backward NZCV flag liveness**, **direct compare + branch/select fusion** (`B.cond`, `CSEL`/`CSINC`/`CSINV`/`CSNEG`/`FCSEL` with `Zicond` fast-path), **register-held lazy NZCV** (`s8–s10`) with trap reconstruction, **BigBlock multi-block trace merging**, **shadow `BL`/`RET` return prediction** + `Zicfilp` `lpad`, **hybrid `Ssdtso` + intra-trace Stack-Frame FSM fence elision** (`stack_frame_fsm.{h,cc}`), **asynchronous Tier-2 recompilation worker** (hotness threshold `10,000` + lock-free `memory_order_release` hot-swap), runtime RVA23 & Vector Crypto fast-paths, and `VLEN >= 256`-safe 128-bit ASIMD NEON lowering. |
+| **Translation Cache, Inline PIC & Persistent PGO Cache** | `runtime_primitives/`, `code_gen_lib/all_to_riscv64/`, `runtime/` | Two-level atomic `TranslationCache` (`kInterpreted` → `kLiteTranslated` → `kHeavyOptimized`), **W^X-compliant thread-safe 2-entry inline polymorphic jump cache (PIC)** for `BR`/`BLR` (`indirect_branch_pic.{h,cc}`), **persistent on-disk PGO JIT cache** (`disk_translation_cache.{h,cc}` keyed by ELF64 `NT_GNU_BUILD_ID` + capability fingerprint including `vlen_bits` and `has_ssdtso`, 64-bit FNV-1a checksums, atomic `rename()`), direct/indirect dispatch chaining, pending-signal checks at region exits, and `__riscv_flush_icache` coherency. |
+| **Speculative SMC Deopt & ELF VLA RVV Hooks** | `guest_os_primitives/speculative_smc.{h,cc}`, `runtime/arm64/elf_signature_scanner.cc`, `intrinsics/all_to_riscv64/vla_rvv_hooks.{h,cc}` | **Signal-driven speculative SMC deoptimization**: write-protects guest-writable translated code pages (`mprotect(PROT_READ)`), intercepts `SIGSEGV`/`SIGBUS` write faults via a lock-free async-signal-safe page table, reconstructs exact AArch64 GPR + `NZCV` state, steps the faulting store, invalidates affected blocks/PIC entries, and recompiles cleanly. **Static ELF64 signature scanner** matches stripped `.text` hot routines (`memcpy`, `memset`, `memmove`, `memcmp`, `adler32`, `crc32`, AES-128, SHA-256) and redirects them directly to hand-tuned **VLA RVV 1.0** (`vsetvli`, scaling automatically across `VLEN=128/256/512`) and **`Zvkn`** native RISC-V routines. |
 | **OS, Signals & Dynamic Linux Loader** | `guest_os_primitives/`, `guest_loader/`, `kernel_api/arm64/`, `program_runner/` | Guest thread lifecycle, asm-generic ARM64 ↔ RISC-V64 syscall translation, RV64 `ucontext_t` ↔ ARM64 `sigcontext` signal marshaling, and dynamic Linux `aarch64` `ET_DYN` + `PT_INTERP` execution (`/lib/ld-linux-aarch64.so.1` + `/etc/ld.so.cache` + `/lib/aarch64-linux-gnu/*` redirected via `NANDINA_SYSROOT`) with `tools/register_binfmt_arm64.sh`. |
 | **NativeBridge, JNI & Proxies** | `native_bridge/`, `jni/`, `proxy_loader/`, `android_api/` | Shared `libnandina.so` exporting `android::NativeBridgeCallbacks NativeBridgeItf`, 229-slot shadow `JNIEnv` / `JavaVM` bridging (AAPCS64 `va_list` `Call*MethodV` → `Call*MethodA` forwarding and `RegisterNatives` guest callback wrapping), 22 NDK proxy libraries (`libberberis_proxy_*`), plus 11 `digitalis_extra_proxy` fast-path trampoline libraries. |
 | **AOSP Integration Kit** | `aosp_patches/` | Automated, idempotent `frameworks/libs/native_bridge_support` RV64 host patcher (`apply_aosp_riscv64_native_bridge.py`), `local_manifest_nandina.xml`, and Soong/`PRODUCT_PACKAGES` validation. |
@@ -34,7 +36,8 @@ Translated code runs under a fixed, zero-split register convention shared across
 | `s0` (`fp`, `x8`) | Pinned `ThreadState*` | Matches `runtime_library_riscv64.cc` entry prologue (`mv fp, a0`). |
 | `s1` (`x9`) | Cached guest `TPIDR_EL0` | Kept live across translated regions (`ThreadState::tls`). |
 | `s11` (`x27`) | Guest `insn_addr` carrier | Handed between regions and `EmitDirect/IndirectDispatch`. |
-| `a0–a7`, `s2–s10` (17 regs) | Block-local LRU GPR cache | Caches ARM64 `x0–x30` / `sp` (`a0–a7` spilled around host helper calls). |
+| `a0–a7`, `s2–s7` (14 regs) | Block-local LRU GPR cache | Caches ARM64 `x0–x30` / `sp` (`a0–a7` spilled around host helper calls). |
+| `s8–s10` (3 regs) | Deferred ("lazy") `NZCV` state | Holds `(lazy_op_type, lazy_lhs, lazy_rhs)` across merged blocks; materialized on demand and reconstructed in `SIGSEGV`/`SIGBUS` handlers. |
 | `t0–t5` (6 regs) | Translator scratch pool | Strict 6-register scratch invariant; no hidden macro-assembler scratch. |
 | `t6` (`x31`) | Dispatcher / macro temp | Reserved for `EmitDirect/IndirectDispatch` and long-branch stubs. |
 | `sp`, `tp`, `gp`, `ra` | Host-reserved | Host TLS (`tp`) is never clobbered by translated code. |
@@ -164,13 +167,29 @@ for cfg in "NANDINA_MODE=interpreter" "NANDINA_MODE=lite NANDINA_RVV=1" "NANDINA
 done
 ```
 
-Measured on `qemu-riscv64-static` (`rv64,v=true,vlen=128,zba=true,zbb=true`, `80x48` `nandina_sdf_v1`):
+Measured on `qemu-riscv64-static` (`80x48` `nandina_sdf_v1`, Release `-O3` build, `raymarcher_riscv64` native baseline vs. translated `raymarcher_arm64`):
 
-| Mode | FNV-1a Checksum | Elapsed | Speedup vs. Tier-0 |
-|---|---|---|---|
-| **DynaRec + RVV 1.0** (`NANDINA_MODE=lite`, default) | `9a0aec7bcbc53c7d` | **1,829.64 ms** | **12.6×** |
-| **DynaRec Scalar/SWAR** (`NANDINA_DISABLE_RVV=1`) | `9a0aec7bcbc53c7d` | **1,813.55 ms** | **12.7×** |
-| **Tier-0 Interpreter** (`NANDINA_MODE=interpret-only`) | `9a0aec7bcbc53c7d` | **23,056.40 ms** | 1.0× |
+| Mode | FNV-1a Checksum | Elapsed | Speedup vs. Tier-0 | Overhead vs. Native RV64 |
+|---|---|---:|---:|---:|
+| **Native RV64** (`raymarcher_riscv64`, `VLEN=256` RVA23) | `01ab462f135e270a` | **56.41 ms** | *(native baseline)* | **1.00×** |
+| **Native RV64** (`raymarcher_riscv64`, `VLEN=128` RVA22) | `01ab462f135e270a` | **57.44 ms** | *(native baseline)* | 1.02× |
+| **DynaRec Scalar/SWAR** (`NANDINA_RVV=0`, `VLEN=128`) | `9a0aec7bcbc53c7d` | **408.84 ms** | **9.51×** | **7.25×** |
+| **DynaRec RVA23 + Warm PGO Disk Cache** (`VLEN=256`) | `9a0aec7bcbc53c7d` | **410.08 ms** | **9.48×** | **7.27×** |
+| **DynaRec RVA22 + RVV 1.0** (`VLEN=128`, default) | `9a0aec7bcbc53c7d` | **418.09 ms** | **9.30×** | **7.41×** |
+| **DynaRec RVA23 + Cold PGO Disk Cache** (`VLEN=256`) | `9a0aec7bcbc53c7d` | **481.58 ms** | **8.07×** | 8.54× |
+| **Tier-0 Interpreter** (`NANDINA_MODE=interpreter`) | `9a0aec7bcbc53c7d` | **3,886.23 ms** | 1.00× | 68.89× |
+
+*(Note: native `raymarcher_riscv64` and translated `raymarcher_arm64` use different compiler libm `sinf`/`cosf` rounding implementations, so their checksums differ by 1 ULP while all translated modes match `9a0aec7bcbc53c7d` bit-for-bit.)*
+
+#### `bench_rva23_arm64` Microbenchmark (`qemu-riscv64-static`, bit-exact checksum `c9580c2b4c6e6f7b`)
+
+| Kernel / Total | `interpreter` | `rva22` (`VLEN=128`) | `rva23` (`VLEN=256`, `Zicond`+`Zfa`+`Zvbb`) | RVA23 vs. RVA22 |
+|---|---:|---:|---:|---:|
+| `zicond_csel` (`CSEL`/`CSINC`/`CSINV`/`CSNEG`) | 47.16 ms | 6.61 ms | 7.12 ms | 0.93× |
+| `zalasr_ldar_stlr` (`LDAR*`/`STLR*`) | 37.58 ms | 1.40 ms | 3.69 ms | — |
+| `zfa_fmov_fjcvtzs` (`FMOV #imm` + `FJCVTZS`) | 256.06 ms | 9.52 ms | 14.90 ms | — |
+| `zvbb_neon_bitmanip` (`RBIT`/`CNT`/`CLZ`/`BIC`/`REV*`) | 134.59 ms | 91.88 ms | **56.18 ms** | **1.64×** |
+| **Total** | **475.39 ms** | **109.41 ms** | **81.90 ms** | **1.34×** (**5.80×** vs. Tier-0) |
 
 ---
 
@@ -256,8 +275,14 @@ Nandina accepts `NANDINA_*` environment variables (and Android `nandina.*` / `ro
 | `NANDINA_RVV` / `NANDINA_DISABLE_RVV` | — | Set `NANDINA_RVV=0` or `NANDINA_DISABLE_RVV=1` to disable RVV 1.0 vector codegen in `lite_translator/arm64_to_riscv64` and force scalar/SWAR NEON paths (even when `AT_HWCAP` advertises `V` with `vlenb >= 16`). Default (`NANDINA_RVV=1`) enables RVV 1.0 when supported by hardware. |
 | `NANDINA_RVA23` | `ro.nandina.rva23` | Master toggle for runtime-detected **RVA23 & Vector Crypto** fast-paths (`HostRva23Caps`). Set `NANDINA_RVA23=0` to force baseline RVA22 codegen; default (`1`) enables detected extensions. |
 | `NANDINA_ZICOND`, `NANDINA_ZFA`, `NANDINA_ZVBB`, `NANDINA_ZALASR` | `ro.nandina.*` | Per-extension overrides (`0` = force off, `1` = force on) for RVA23 fast-paths (`Zicond` branchless select, `Zfa` FP min/max/round/imm, `Zvbb` vector bitmanip, `Zalasr` load-acquire/store-release). |
-| `NANDINA_ZVKNED`, `NANDINA_ZVKNHB`, `NANDINA_ZVBC` | `ro.nandina.*` | Per-extension overrides (`0` = force off, `1` = force on) for RVA23 Vector Crypto fast-paths (`Zvkned` AES, `Zvknhb` SHA-256, `Zvbc` carryless multiply for `PMULL`/`PMULL2`). When disabled or unsupported, Nandina routes ARMv8 crypto to compiled C++ intrinsic thunks with zero `InterpretInsn` bailouts. |
-| `NANDINA_CACHE_DIR` / `NANDINA_DISK_CACHE` | — | Set `NANDINA_CACHE_DIR=<dir>` to enable the persistent on-disk RV64 JIT translation cache (keyed by module hash, ABI version, `HostRva23Caps` bitmask, and RVV state; symbolic relocations only; 64-bit FNV-1a checksum + atomic `rename()`). Disabled cleanly when unset or `NANDINA_DISK_CACHE=0`. |
+| `NANDINA_ZVKN`, `NANDINA_ZVKNED`, `NANDINA_ZVKNHB`, `NANDINA_ZVBC` | `ro.nandina.*` | Per-extension overrides (`0` = force off, `1` = force on) for RVA23 Vector Crypto fast-paths (`Zvkn` suite, `Zvkned` AES, `Zvknhb` SHA-256, `Zvbc` carryless multiply for `PMULL`/`PMULL2`). When disabled or unsupported, Nandina routes ARMv8 crypto to compiled C++ intrinsic thunks with zero `InterpretInsn` bailouts. |
+| `NANDINA_SSDTSO`, `NANDINA_ZICFILP`, `NANDINA_ZICFISS`, `NANDINA_SUPM` | `ro.nandina.*` | Per-extension overrides (`0`/`1`) for dynamic TSO (`prctl` `PR_SET_MEMORY_CONSISTENCY_MODEL`), landing pads (`lpad 0`), shadow stacks, and user-mode pointer masking. |
+| `NANDINA_BIGBLOCK_MAX_INSNS` | — | Configurable instruction cap for multi-block BigBlock trace merging (default `64`; Tier-2 uses `128`). |
+| `NANDINA_AGGRESSIVE_FLAG_ELISION` | — | Set `1` to enable aggressive cross-exit dead-flag elision (default `0`: strict ABI/signal safety at unlinked exits). |
+| `NANDINA_TIER2` / `NANDINA_TIER2_THRESHOLD` | — | Enable/disable asynchronous Tier-2 background recompilation (`1`/`0`, default `1`) and set hotness hit threshold (default `10000`). |
+| `NANDINA_SPECULATIVE_SMC` | — | Enable/disable signal-driven speculative SMC write-protection (`mprotect(PROT_READ)`) and `SIGSEGV`/`SIGBUS` deoptimization (default `1`). |
+| `NANDINA_ELF_HOOKS` | — | Enable/disable static ELF64 `.text` signature scanning and direct native VLA RVV 1.0 / `Zvkn` function hooking (default `1`). |
+| `NANDINA_CACHE_DIR` / `NANDINA_DISK_CACHE` | — | Set `NANDINA_CACHE_DIR=<dir>` to enable the persistent on-disk PGO RV64 JIT translation cache (keyed by ELF64 `NT_GNU_BUILD_ID` / module hash, ABI version, `device_arch_info` capability fingerprint including `vlen_bits` & `has_ssdtso`; symbolic relocations only; 64-bit FNV-1a checksum + atomic `rename()`). Disabled cleanly when unset or `NANDINA_DISK_CACHE=0`. |
 | `NANDINA_SYSROOT` | — | Guest ARM64 Linux sysroot directory (e.g. `/usr/aarch64-linux-gnu`) used by `nandina_program_runner_arm64` to resolve `PT_INTERP` (`/lib/ld-linux-aarch64.so.1`) and redirect `/etc/ld.so.cache`, `/etc/ld.so.preload`, and `/lib/aarch64-linux-gnu/*` opens. Also configurable via `-r <sysroot>`. |
 | `NANDINA_FLAGS` (`BERBERIS_FLAGS`) | `ro.nandina.flags` (`ro.berberis.flags`) | Comma-separated runtime flags, e.g. `disable-ir-check`, `disable-reg-map`, `verbose-translation`, `accurate-sigsegv`, `top-byte-ignore`, `print-translated-addrs`. |
 | `NANDINA_TRACING` (`BERBERIS_TRACING`) | `nandina.tracing` (`berberis.tracing`) | Enable runtime tracing diagnostics. |

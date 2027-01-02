@@ -22,39 +22,66 @@
 #include <vector>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/decoder/arm64/decoder.h"
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "lite_translator/arm64_to_riscv64/lite_translator.h"
+#include "lite_translator/arm64_to_riscv64/stack_frame_fsm.h"
 
 namespace berberis {
 
 namespace {
 
-// Lightweight single-block forward pre-scan of ARM64 instructions to determine
-// per-instruction NZCV liveness. If a flag-setting instruction is followed
-// within the same basic block by another instruction that overwrites all 4 NZCV
-// bits before any flag-reading instruction or block terminator, its NZCV pack
-// can be elided safely without changing architectural state at block exit.
+// Fast backward NZCV liveness pass over AArch64 blocks and bounded fallthrough/
+// branch traces. Prunes dead flag updates on ADDS, SUBS, ANDS, BICS, CMP, CMN,
+// and TST while defaulting to strict ABI/signal safety at unlinked exits.
 enum class FlagBehavior : uint8_t {
-  kNone,      // Neither reads nor writes NZCV
-  kWriteAll,  // Unconditionally overwrites all 4 NZCV bits (ADDS/SUBS/ANDS/BICS)
-  kRead,      // Reads NZCV (may also write NZCV, e.g. ADC/SBC/CCMP/FCCMP)
-  kExit,      // Terminates basic block or conservative barrier (assume live)
+  kNone,        // Neither reads nor writes NZCV.
+  kWriteAll,    // Unconditionally overwrites all 4 NZCV bits.
+  kRead,        // Reads NZCV (may also write NZCV, e.g. ADC/SBC/CCMP/FCCMP/CSEL/MRS NZCV).
+  kBranchCond,  // B.cond: reads NZCV (when cond < 14) and terminates block.
+  kExitAbi,     // BL / BLR / RET: terminates block; NZCV is caller-saved under AAPCS64.
+  kExitBranch,  // B / CBZ / CBNZ / TBZ / TBNZ: terminates block without reading NZCV.
+  kExitOpaque,  // BR / SVC / BRK / ISB / unknown barrier: always assume live.
 };
 
+bool IsTerminator(FlagBehavior b) {
+  return b == FlagBehavior::kBranchCond || b == FlagBehavior::kExitAbi ||
+         b == FlagBehavior::kExitBranch || b == FlagBehavior::kExitOpaque;
+}
+
 FlagBehavior ClassifyInsnFlags(uint32_t insn) {
-  // Unconditional / conditional / compare / test / register branches & system calls.
   uint32_t op0 = (insn >> 25) & 0xf;
 
   // Branches, Exception Generating and System instructions: op0 == 101x.
   if ((op0 & 0xe) == 0xa) {
-    // B.cond: 01010100 ...
+    // B.cond: 01010100 imm19 0 cond
     if ((insn & 0xff00'0010u) == 0x5400'0000u) {
-      return FlagBehavior::kExit;
+      uint8_t cond = static_cast<uint8_t>(insn & 0xfu);
+      return (cond >= 14u) ? FlagBehavior::kExitBranch : FlagBehavior::kBranchCond;
     }
-    // NOP / DMB / DSB / ISB hints.
-    if (insn == 0xd503'201fu) {
+    // Unconditional branch B (000101 imm26) / BL (100101 imm26).
+    if ((insn & 0xfc00'0000u) == 0x1400'0000u) {
+      return FlagBehavior::kExitBranch;
+    }
+    if ((insn & 0xfc00'0000u) == 0x9400'0000u) {
+      return FlagBehavior::kExitAbi;
+    }
+    // CBZ / CBNZ: x011010x ...
+    if ((insn & 0x7e00'0000u) == 0x3400'0000u) {
+      return FlagBehavior::kExitBranch;
+    }
+    // TBZ / TBNZ: x011011x ...
+    if ((insn & 0x7e00'0000u) == 0x3600'0000u) {
+      return FlagBehavior::kExitBranch;
+    }
+    // BLR (11010110 00111111 000000 Rn 00000) / RET (11010110 01011111 000000 Rn 00000).
+    if ((insn & 0xffff'fc1fu) == 0xd63f'0000u || (insn & 0xffff'fc1fu) == 0xd65f'0000u) {
+      return FlagBehavior::kExitAbi;
+    }
+    // NOP / IC IVAU XZR / DMB / DSB hints.
+    if (insn == 0xd503'201fu || insn == 0xd50b'753fu) {
       return FlagBehavior::kNone;
     }
     if ((insn & 0xffff'f0ffu) == 0xd503'30bfu ||  // DMB
@@ -62,32 +89,39 @@ FlagBehavior ClassifyInsnFlags(uint32_t insn) {
       return FlagBehavior::kNone;
     }
     if ((insn & 0xffff'f0ffu) == 0xd503'30dfu) {  // ISB (unchained region exit)
-      return FlagBehavior::kExit;
+      return FlagBehavior::kExitOpaque;
     }
-    // MRS/MSR TPIDR_EL0: safe, does not touch NZCV.
+    // MRS/MSR TPIDR_EL0: does not touch NZCV.
     if ((insn & 0xffff'ffe0u) == 0xd53b'd040u || (insn & 0xffff'ffe0u) == 0xd51b'd040u) {
       return FlagBehavior::kNone;
     }
-    // All other branches/system insns (B, BL, CBZ, CBNZ, TBZ, TBNZ, RET, BR, BLR, SVC, MRS NZCV).
-    return FlagBehavior::kExit;
+    // MRS Xt, NZCV / MSR NZCV, Xt.
+    if ((insn & 0xffff'ffe0u) == 0xd53b'4200u) {
+      return FlagBehavior::kRead;
+    }
+    if ((insn & 0xffff'ffe0u) == 0xd51b'4200u) {
+      return FlagBehavior::kWriteAll;
+    }
+    // All other branches/system insns (BR, SVC, BRK, IC, etc.).
+    return FlagBehavior::kExitOpaque;
   }
 
   // Data Processing -- Immediate: op0 == 100x.
   if ((op0 & 0xe) == 0x8) {
     uint32_t op = (insn >> 23) & 0x7;
     if (op == 0b010) {
-      // ADD/ADDS/SUB/SUBS (immediate): bit 29 is S.
+      // ADD/ADDS/SUB/SUBS/CMP/CMN (immediate): bit 29 is S.
       return ((insn >> 29) & 1u) ? FlagBehavior::kWriteAll : FlagBehavior::kNone;
     }
     if (op == 0b100) {
-      // Logical (immediate): opc = bits[30:29]; 11 == ANDS.
+      // Logical (immediate): opc = bits[30:29]; 11 == ANDS/TST.
       return (((insn >> 29) & 0x3u) == 0x3u) ? FlagBehavior::kWriteAll : FlagBehavior::kNone;
     }
     if (op == 0b000 || op == 0b001 || op == 0b101 || op == 0b110 || op == 0b111) {
       // ADR/ADRP, MOVZ/MOVN/MOVK, Bitfield, Extract.
       return FlagBehavior::kNone;
     }
-    return FlagBehavior::kExit;
+    return FlagBehavior::kExitOpaque;
   }
 
   // Data Processing -- Register: op0 == x101.
@@ -100,23 +134,23 @@ FlagBehavior ClassifyInsnFlags(uint32_t insn) {
     if ((insn & 0x1f00'0000u) == 0x0b00'0000u) {
       return ((insn >> 29) & 1u) ? FlagBehavior::kWriteAll : FlagBehavior::kNone;
     }
-    // Add/Sub (with carry): ADC/ADCS/SBC/SBCS read C!
+    // Add/Sub (with carry): ADC/ADCS/SBC/SBCS read C.
     if ((insn & 0x1fe0'fc00u) == 0x1a00'0000u) {
       return FlagBehavior::kRead;
     }
-    // Conditional compare (CCMP/CCMN): reads & writes NZCV!
+    // Conditional compare (CCMP/CCMN): reads & writes NZCV.
     if ((insn & 0x1fe0'0400u) == 0x1a40'0000u) {
       return FlagBehavior::kRead;
     }
-    // Conditional select (CSEL/CSINC/CSINV/CSNEG): reads NZCV!
+    // Conditional select (CSEL/CSINC/CSINV/CSNEG): reads NZCV.
     if ((insn & 0x1fe0'0000u) == 0x1a80'0000u) {
       return FlagBehavior::kRead;
     }
-    // Data-processing 1-source / 2-source / 3-source (MUL/MADD/DIV/CLZ/RBIT/REV/etc.):
+    // Data-processing 1-source / 2-source / 3-source (MUL/MADD/DIV/CLZ/RBIT/REV/etc.).
     if ((insn & 0x1fe0'0000u) == 0x1ac0'0000u || (insn & 0x1f00'0000u) == 0x1b00'0000u) {
       return FlagBehavior::kNone;
     }
-    return FlagBehavior::kExit;
+    return FlagBehavior::kExitOpaque;
   }
 
   // Loads and Stores: op0 == x1x0.
@@ -124,46 +158,304 @@ FlagBehavior ClassifyInsnFlags(uint32_t insn) {
     return FlagBehavior::kNone;
   }
 
-  // Conservative default (FP compare/conditional compare/unknown instructions):
-  // treat as reading/needing live NZCV so we never elide a required flag update.
+  // Data Processing -- Scalar Floating-Point and Advanced SIMD: op0 == x111.
+  if ((op0 & 0x7) == 0x7) {
+    // FCMP / FCMPE: overwrites all 4 NZCV bits.
+    if ((insn & 0x5f20'fc00u) == 0x1e20'2000u) {
+      return FlagBehavior::kWriteAll;
+    }
+    // FCCMP / FCCMPE: reads & writes NZCV.
+    if ((insn & 0x5f20'0c00u) == 0x1e20'0400u) {
+      return FlagBehavior::kRead;
+    }
+    // FCSEL: reads NZCV.
+    if ((insn & 0x5f20'0c00u) == 0x1e20'0c00u) {
+      return FlagBehavior::kRead;
+    }
+    // FJCVTZS: writes Z, clears N/C/V.
+    if ((insn & 0xffff'fc00u) == 0x1e7e'0000u) {
+      return FlagBehavior::kWriteAll;
+    }
+    return FlagBehavior::kRead;
+  }
+
+  // Conservative default: assume live NZCV is required.
   return FlagBehavior::kRead;
 }
 
-std::vector<bool> ComputeFlagsLiveMap(GuestAddr start_pc, GuestAddr end_pc, uint32_t max_insns) {
-  std::vector<FlagBehavior> behaviors;
-  behaviors.reserve(max_insns);
-  for (uint32_t i = 0; i < max_insns; ++i) {
-    GuestAddr pc = start_pc + static_cast<GuestAddr>(i) * 4;
-    if (pc >= end_pc) {
-      break;
+bool SameGuestPage(GuestAddr a, GuestAddr b) {
+  return (a & ~GuestAddr{0xfff}) == (b & ~GuestAddr{0xfff});
+}
+
+// Bounded lookahead along a straight-line successor path (same 4KB page, within
+// [min_pc, end_pc)) used only when aggressive cross-exit dead-flag elision is enabled.
+// Returns true iff every instruction along the path unconditionally kills NZCV
+// (via kWriteAll or AAPCS64 kExitAbi) before any flag read or opaque exit.
+bool PathKillsFlagsBeforeRead(GuestAddr pc, GuestAddr origin_pc, GuestAddr end_pc) {
+  constexpr uint32_t kMaxLookaheadInsns = 8;
+  for (uint32_t step = 0; step < kMaxLookaheadInsns; ++step) {
+    GuestAddr cur = pc + static_cast<GuestAddr>(step) * 4;
+    if (cur >= end_pc || !SameGuestPage(cur, origin_pc)) {
+      return false;
     }
     uint32_t insn = 0;
-    std::memcpy(&insn, ToHostAddr<const void>(pc), sizeof(insn));
+    std::memcpy(&insn, ToHostAddr<const void>(cur), sizeof(insn));
     FlagBehavior b = ClassifyInsnFlags(insn);
-    behaviors.push_back(b);
-    if (b == FlagBehavior::kExit) {
-      break;
+    switch (b) {
+      case FlagBehavior::kNone:
+        continue;
+      case FlagBehavior::kWriteAll:
+      case FlagBehavior::kExitAbi:
+        return true;
+      case FlagBehavior::kRead:
+      case FlagBehavior::kBranchCond:
+      case FlagBehavior::kExitBranch:
+      case FlagBehavior::kExitOpaque:
+        return false;
     }
   }
+  return false;
+}
 
-  std::vector<bool> live_after(behaviors.size(), true);
-  bool live = true;  // Flags are conservatively live at region exit.
-  for (size_t i = behaviors.size(); i-- > 0;) {
-    live_after[i] = live;
-    switch (behaviors[i]) {
+int64_t SignExtendOffset(uint32_t raw, uint8_t bits) {
+  uint32_t shift = 32u - bits;
+  return static_cast<int64_t>(static_cast<int32_t>(raw << shift) >> shift);
+}
+
+bool ComputeExitFlagsLive(GuestAddr last_pc,
+                          uint32_t last_insn,
+                          FlagBehavior last_behavior,
+                          GuestAddr end_pc,
+                          bool aggressive) {
+  if (!aggressive) {
+    // Strict default: always preserve architectural NZCV at region exits.
+    return true;
+  }
+  if (last_behavior == FlagBehavior::kExitAbi) {
+    // Under AAPCS64, NZCV is caller-saved across BL / BLR / RET.
+    return false;
+  }
+  if (last_behavior == FlagBehavior::kExitOpaque) {
+    return true;
+  }
+  if (!IsTerminator(last_behavior)) {
+    // Region hit max instruction count; inspect fallthrough trace.
+    return !PathKillsFlagsBeforeRead(last_pc + 4, last_pc, end_pc);
+  }
+  // Unconditional direct B: 000101 imm26.
+  if ((last_insn & 0xfc00'0000u) == 0x1400'0000u) {
+    int64_t off = SignExtendOffset(last_insn & 0x03ff'ffffu, 26) * 4;
+    GuestAddr target = static_cast<GuestAddr>(static_cast<int64_t>(last_pc) + off);
+    return !PathKillsFlagsBeforeRead(target, last_pc, end_pc);
+  }
+  // Conditional branch B.cond / CBZ / CBNZ (imm19) or TBZ / TBNZ (imm14).
+  GuestAddr fallthrough = last_pc + 4;
+  GuestAddr target = 0;
+  if ((last_insn & 0xff00'0010u) == 0x5400'0000u ||
+      (last_insn & 0x7e00'0000u) == 0x3400'0000u) {
+    int64_t off = SignExtendOffset((last_insn >> 5) & 0x7ffffu, 19) * 4;
+    target = static_cast<GuestAddr>(static_cast<int64_t>(last_pc) + off);
+  } else if ((last_insn & 0x7e00'0000u) == 0x3600'0000u) {
+    int64_t off = SignExtendOffset((last_insn >> 5) & 0x3fffu, 14) * 4;
+    target = static_cast<GuestAddr>(static_cast<int64_t>(last_pc) + off);
+  } else {
+    return true;
+  }
+  // Both taken and fallthrough paths must kill flags before reading them.
+  return !(PathKillsFlagsBeforeRead(fallthrough, last_pc, end_pc) &&
+           PathKillsFlagsBeforeRead(target, last_pc, end_pc));
+}
+
+bool ResolveAggressiveFlagElision(FlagLivenessMode mode) {
+  switch (mode) {
+    case FlagLivenessMode::kStrict:
+      return false;
+    case FlagLivenessMode::kAggressive:
+      return true;
+    case FlagLivenessMode::kDefault:
+      return IsAggressiveFlagElisionEnabled();
+  }
+  return false;
+}
+
+bool TryDecodeUncondDirectBranchTarget(GuestAddr pc, uint32_t insn, GuestAddr* out_target) {
+  // Unconditional direct B: 000101 imm26.
+  if ((insn & 0xfc00'0000u) == 0x1400'0000u) {
+    int64_t off = SignExtendOffset(insn & 0x03ff'ffffu, 26) * 4;
+    *out_target = static_cast<GuestAddr>(static_cast<int64_t>(pc) + off);
+    return true;
+  }
+  // Unconditional B.al / B.nv: 01010100 imm19 0 111x.
+  if ((insn & 0xff00'0010u) == 0x5400'0000u && (insn & 0xfu) >= 14u) {
+    int64_t off = SignExtendOffset((insn >> 5) & 0x7ffffu, 19) * 4;
+    *out_target = static_cast<GuestAddr>(static_cast<int64_t>(pc) + off);
+    return true;
+  }
+  return false;
+}
+
+bool TryDecodeCondBranchTarget(GuestAddr pc, uint32_t insn, GuestAddr* out_target) {
+  // B.cond (cond < 14) or CBZ/CBNZ (imm19).
+  if (((insn & 0xff00'0010u) == 0x5400'0000u && (insn & 0xfu) < 14u) ||
+      (insn & 0x7e00'0000u) == 0x3400'0000u) {
+    int64_t off = SignExtendOffset((insn >> 5) & 0x7ffffu, 19) * 4;
+    *out_target = static_cast<GuestAddr>(static_cast<int64_t>(pc) + off);
+    return true;
+  }
+  // TBZ/TBNZ (imm14).
+  if ((insn & 0x7e00'0000u) == 0x3600'0000u) {
+    int64_t off = SignExtendOffset((insn >> 5) & 0x3fffu, 14) * 4;
+    *out_target = static_cast<GuestAddr>(static_cast<int64_t>(pc) + off);
+    return true;
+  }
+  return false;
+}
+
+bool ComputeTakenBranchFlagsLive(GuestAddr pc,
+                                 uint32_t insn,
+                                 GuestAddr end_pc,
+                                 bool aggressive) {
+  if (!aggressive) {
+    return true;
+  }
+  GuestAddr target = 0;
+  if (!TryDecodeCondBranchTarget(pc, insn, &target)) {
+    return true;
+  }
+  return !PathKillsFlagsBeforeRead(target, pc, end_pc);
+}
+
+struct TraceStep {
+  GuestAddr pc = 0;
+  uint32_t insn = 0;
+  FlagBehavior behavior = FlagBehavior::kNone;
+  bool merge_fallthrough = false;
+  bool merged_uncond_branch = false;
+  bool flags_live_after = true;
+  bool side_exit_flags_live = true;
+};
+
+// Discovers a multi-block ("BigBlock") trace starting at `start_pc`, merging
+// conditional branch fallthroughs and strictly-forward same-page unconditional
+// direct branches (`B`) up to `max_insns`, and computes exact backward NZCV
+// liveness across all merged blocks and side-exits.
+std::vector<TraceStep> DiscoverTraceAndFlagLiveness(GuestAddr start_pc,
+                                                    const LiteTranslateParams& params,
+                                                    uint32_t max_insns,
+                                                    bool aggressive) {
+  constexpr uint32_t kMaxBigBlockSpanBytes = 2048;
+  std::vector<TraceStep> steps;
+  steps.reserve(max_insns);
+
+  GuestAddr cur_pc = start_pc;
+  while (steps.size() < max_insns && cur_pc < params.end_pc) {
+    uint32_t insn = 0;
+    std::memcpy(&insn, ToHostAddr<const void>(cur_pc), sizeof(insn));
+    FlagBehavior b = ClassifyInsnFlags(insn);
+
+    GuestAddr uncond_target = 0;
+    if (params.enable_trace_merging &&
+        TryDecodeUncondDirectBranchTarget(cur_pc, insn, &uncond_target) &&
+        uncond_target > cur_pc && SameGuestPage(uncond_target, start_pc) &&
+        uncond_target < params.end_pc &&
+        (uncond_target + 4 - start_pc) <= kMaxBigBlockSpanBytes &&
+        steps.size() + 1 < max_insns) {
+      steps.push_back(TraceStep{
+          cur_pc,
+          insn,
+          FlagBehavior::kNone,
+          /*merge_fallthrough=*/false,
+          /*merged_uncond_branch=*/true,
+          /*flags_live_after=*/true,
+          /*side_exit_flags_live=*/true,
+      });
+      cur_pc = uncond_target;
+      continue;
+    }
+
+    GuestAddr cond_target = 0;
+    if (params.enable_trace_merging &&
+        TryDecodeCondBranchTarget(cur_pc, insn, &cond_target)) {
+      GuestAddr fallthrough = cur_pc + 4;
+      if (SameGuestPage(fallthrough, start_pc) && fallthrough < params.end_pc &&
+          (fallthrough + 4 - start_pc) <= kMaxBigBlockSpanBytes &&
+          steps.size() + 1 < max_insns) {
+        steps.push_back(TraceStep{
+            cur_pc,
+            insn,
+            b,
+            /*merge_fallthrough=*/true,
+            /*merged_uncond_branch=*/false,
+            /*flags_live_after=*/true,
+            /*side_exit_flags_live=*/true,
+        });
+        cur_pc = fallthrough;
+        continue;
+      }
+    }
+
+    steps.push_back(TraceStep{
+        cur_pc,
+        insn,
+        b,
+        /*merge_fallthrough=*/false,
+        /*merged_uncond_branch=*/false,
+        /*flags_live_after=*/true,
+        /*side_exit_flags_live=*/true,
+    });
+    if (IsTerminator(b)) {
+      break;
+    }
+
+    GuestAddr next_pc = cur_pc + 4;
+    if (!SameGuestPage(next_pc, start_pc) || (next_pc - start_pc) >= kMaxBigBlockSpanBytes) {
+      break;
+    }
+    cur_pc = next_pc;
+  }
+
+  if (steps.empty()) {
+    return steps;
+  }
+
+  const TraceStep& last = steps.back();
+  bool live = ComputeExitFlagsLive(last.pc, last.insn, last.behavior, params.end_pc, aggressive);
+  for (size_t i = steps.size(); i-- > 0;) {
+    TraceStep& step = steps[i];
+    if (step.merge_fallthrough) {
+      bool taken_live = ComputeTakenBranchFlagsLive(step.pc, step.insn, params.end_pc, aggressive);
+      step.side_exit_flags_live = taken_live;
+      step.flags_live_after = live;
+      if (step.behavior == FlagBehavior::kBranchCond) {
+        live = true;
+      } else {
+        live = live || taken_live;
+      }
+      continue;
+    }
+    if (step.merged_uncond_branch) {
+      step.flags_live_after = live;
+      continue;
+    }
+
+    step.flags_live_after = live;
+    switch (step.behavior) {
       case FlagBehavior::kNone:
+      case FlagBehavior::kExitAbi:
+      case FlagBehavior::kExitBranch:
         break;
       case FlagBehavior::kWriteAll:
-        // Previous flag writers before this instruction are dead!
+        // Previous flag writers before this instruction are dead.
         live = false;
         break;
       case FlagBehavior::kRead:
-      case FlagBehavior::kExit:
+      case FlagBehavior::kBranchCond:
+      case FlagBehavior::kExitOpaque:
         live = true;
         break;
     }
   }
-  return live_after;
+  return steps;
 }
 
 }  // namespace
@@ -171,8 +463,20 @@ std::vector<bool> ComputeFlagsLiveMap(GuestAddr start_pc, GuestAddr end_pc, uint
 std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
                                                    MachineCode* machine_code,
                                                    LiteTranslateParams params) {
-  constexpr uint32_t kMaxRegionInsns = 64;
-  std::vector<bool> flags_live = ComputeFlagsLiveMap(start_pc, params.end_pc, kMaxRegionInsns);
+  const uint32_t max_insns =
+      params.max_trace_insns > 0 ? params.max_trace_insns : GetBigBlockMaxInsns();
+  const bool aggressive_flag_elision = ResolveAggressiveFlagElision(params.flag_liveness_mode);
+  std::vector<TraceStep> steps =
+      DiscoverTraceAndFlagLiveness(start_pc, params, max_insns, aggressive_flag_elision);
+
+  // Hybrid Ssdtso / intra-trace Stack-Frame FSM pass for memory ordering tags.
+  std::vector<uint32_t> trace_insns;
+  trace_insns.reserve(steps.size());
+  for (const auto& s : steps) {
+    trace_insns.push_back(s.insn);
+  }
+  const bool use_hardware_tso = TryEnableThreadDynamicTso();
+  const StackFrameFsmResult fsm_result = AnalyzeTraceStackFrameFsm(trace_insns, use_hardware_tso);
 
   LiteTranslator translator(machine_code, start_pc, params);
   SemanticsPlayer<LiteTranslator> player(&translator);
@@ -180,21 +484,52 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
 
   translator.StartRegion(start_pc);
 
-  GuestAddr pc = start_pc;
+  GuestAddr max_pc_end = start_pc;
+  GuestAddr next_exit_pc = start_pc;
   uint32_t insn_count = 0;
-  while (pc < params.end_pc && !translator.is_region_end_reached() &&
-         !translator.ShouldStopRegion(insn_count)) {
-    bool insn_flags_live = insn_count < flags_live.size() ? flags_live[insn_count] : true;
-    translator.StartInstruction(pc, insn_flags_live);
-    uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(pc));
+
+  for (size_t idx = 0; idx < steps.size() && !translator.is_region_end_reached();) {
+    // Only allow an early byte-budget stop when no dead-flag elision is pending
+    // across the boundary into `steps[idx]`.
+    if (insn_count > 0 && steps[idx - 1].flags_live_after &&
+        translator.ShouldStopRegion(insn_count)) {
+      next_exit_pc = steps[idx].pc;
+      break;
+    }
+
+    const TraceStep& step = steps[idx];
+    if (step.pc + 4 > max_pc_end) {
+      max_pc_end = step.pc + 4;
+    }
+    next_exit_pc = step.pc + 4;
+
+    if (step.merged_uncond_branch) {
+      // Unconditional forward B merged inline: zero RV64 instructions emitted;
+      // cached GPRs and register-held lazy NZCV flow straight to target.
+      ++idx;
+      ++insn_count;
+      continue;
+    }
+
+    const MemOrderingTag mem_ordering =
+        idx < fsm_result.ordering_tags.size() ? fsm_result.ordering_tags[idx]
+                                              : MemOrderingTag::kShared;
+    translator.StartInstruction(step.pc, step.flags_live_after, step.merge_fallthrough,
+                                step.side_exit_flags_live, mem_ordering);
+    uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(step.pc));
     translator.EndInstruction();
     uint32_t extra = translator.extra_consumed_bytes();
-    pc += insn_size + extra;
-    insn_count += 1u + (extra / 4u);
+    if (step.pc + insn_size + extra > max_pc_end) {
+      max_pc_end = step.pc + insn_size + extra;
+    }
+    next_exit_pc = step.pc + insn_size + extra;
+    uint32_t consumed_insns = 1u + (extra / 4u);
+    idx += consumed_insns;
+    insn_count += consumed_insns;
   }
 
-  translator.FinishRegion(pc);
-  return {translator.success(), pc};
+  translator.FinishRegion(next_exit_pc);
+  return {translator.success(), max_pc_end};
 }
 
 }  // namespace berberis

@@ -78,6 +78,11 @@ void InitThreadState(ThreadState* state) {
   state->pending_signals_status.store(kPendingSignalsDisabled, std::memory_order_relaxed);
   state->residence = kOutsideGeneratedCode;
   state->instrument_data = nullptr;
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  state->shadow_ret_top = 0;
+  state->shadow_ret_epoch = 0;
+  memset(state->shadow_ret_stack, 0, sizeof(state->shadow_ret_stack));
+#endif
 }
 
 void InitializeNativeBridgeGuestStateHeader(NativeBridgeGuestStateHeader* guest_state_header,

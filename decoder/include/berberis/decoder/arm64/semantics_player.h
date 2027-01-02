@@ -124,6 +124,10 @@ class SemanticsPlayer {
       // BL: save return address in X30.
       Register ret_addr = listener_->GetImm(listener_->GetInsnAddr() + 4);
       listener_->SetReg(30, ret_addr);
+      if constexpr (requires { listener_->BranchLink(args.offset); }) {
+        listener_->BranchLink(args.offset);
+        return;
+      }
     }
     listener_->Branch(args.offset);
   }
@@ -146,6 +150,16 @@ class SemanticsPlayer {
       }
       Register ret_addr = listener_->GetImm(listener_->GetInsnAddr() + 4);
       listener_->SetReg(30, ret_addr);
+      if constexpr (requires { listener_->BranchLinkRegister(target); }) {
+        listener_->BranchLinkRegister(target);
+        return;
+      }
+    }
+    if (args.is_ret) {
+      if constexpr (requires { listener_->Return(target); }) {
+        listener_->Return(target);
+        return;
+      }
     }
     listener_->BranchRegister(target);
   }

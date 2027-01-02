@@ -23,13 +23,16 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
+#include "berberis/guest_os_primitives/speculative_smc.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime/disk_translation_cache.h"
+#include "berberis/runtime/tier2_worker.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
+#include "berberis/runtime_primitives/indirect_branch_pic.h"
 #include "berberis/runtime_primitives/recovery_code.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
@@ -63,6 +66,8 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_Interpr
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
     ThreadState* state) {
+  SpeculativeSmcTracker::GetInstance()->DrainGlobalPendingInvalidations();
+  SyncShadowReturnStack(state);
   GuestAddr pc = state->cpu.insn_addr;
   TranslationCache* cache = TranslationCache::GetInstance();
   GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
@@ -90,10 +95,17 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
 
   DiskTranslationCache* disk_cache = DiskTranslationCache::GetInstance();
   uint32_t guest_size = 0;
+  bool loaded_tier2 = false;
   const bool loaded_from_disk =
       disk_cache->TryLoad(pc, params.enable_reg_mapping, params.allow_dispatch, &machine_code,
-                          &guest_size);
+                          &guest_size, &loaded_tier2);
   if (!loaded_from_disk) {
+    Tier2Worker* tier2 = Tier2Worker::GetInstance();
+    if (tier2->IsEnabled()) {
+      params.enable_self_profiling = true;
+      params.counter_location = nullptr;  // Use relocatable indexed counter table.
+      params.counter_threshold = tier2->GetHotnessThreshold();
+    }
     auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
     if (!success || stop_pc <= pc) {
       cache->SetTranslatedAndUnlock(
@@ -102,7 +114,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
     }
     guest_size = static_cast<uint32_t>(stop_pc - pc);
     disk_cache->Store(pc, guest_size, params.enable_reg_mapping, params.allow_dispatch,
-                      machine_code);
+                      machine_code, /*is_tier2=*/false);
   }
 
   HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&machine_code);
@@ -116,8 +128,9 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
       pc,
       entry,
       guest_size,
-      GuestCodeEntry::Kind::kLiteTranslated,
+      loaded_tier2 ? GuestCodeEntry::Kind::kHeavyOptimized : GuestCodeEntry::Kind::kLiteTranslated,
       HostCodePiece{host_code, machine_code.install_size()});
+  SpeculativeSmcTracker::GetInstance()->ProtectTranslatedRange(pc, pc + guest_size);
 }
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
@@ -136,7 +149,10 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void
 berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
-  UNUSED(state);
+  if (!state) {
+    return;
+  }
+  Tier2Worker::GetInstance()->Enqueue(state->cpu.insn_addr);
 }
 
 }  // namespace berberis

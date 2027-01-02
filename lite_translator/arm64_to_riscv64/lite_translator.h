@@ -28,6 +28,7 @@
 #include "berberis/guest_state/guest_state_arch.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "lite_translator/arm64_to_riscv64/register_cache.h"
+#include "lite_translator/arm64_to_riscv64/stack_frame_fsm.h"
 
 namespace berberis {
 
@@ -58,7 +59,11 @@ class LiteTranslator {
 
   // Region lifecycle.
   void StartRegion(GuestAddr start_pc);
-  void StartInstruction(GuestAddr pc, bool flags_live);
+  void StartInstruction(GuestAddr pc,
+                        bool flags_live,
+                        bool merge_fallthrough = false,
+                        bool side_exit_flags_live = true,
+                        MemOrderingTag mem_ordering = MemOrderingTag::kShared);
   void EndInstruction();
   void FinishRegion(GuestAddr next_pc);
 
@@ -145,8 +150,11 @@ class LiteTranslator {
 
   // Control flow & system instructions.
   void Branch(int32_t offset);
+  void BranchLink(int32_t offset);
   void BranchCond(Condition cond, int32_t offset);
   void BranchRegister(Register target);
+  void BranchLinkRegister(Register target);
+  void Return(Register target);
   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset);
   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset);
   void Svc(uint16_t imm);
@@ -275,12 +283,23 @@ class LiteTranslator {
     Asm::Label* slow_label;
     Asm::Label* resume_label;
     GuestAddr insn_pc;
+    Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
   };
 
   struct RecoveryStub {
     Asm::Label* label;
     GuestAddr insn_pc;
+    Rv64LazyFlagOp lazy_flag_op;
+    std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
+  };
+
+  struct SideExitStub {
+    Asm::Label* label;
+    GuestAddr target_pc;
+    bool check_pending_signals;
+    bool flags_live;
+    Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
   };
 
@@ -308,6 +327,10 @@ class LiteTranslator {
   // at `pc_` so precise guest fault state / signal delivery is preserved.
   Asm::Label* MakeRecoveryLabel();
 
+  // Schedule an out-of-line side-exit stub for a merged conditional branch so
+  // the hot fallthrough path keeps cached GPRs and lazy NZCV intact.
+  Asm::Label* AddSideExit(GuestAddr target_pc, bool check_pending_signals, bool flags_live);
+
   // Relocatable 64-bit constant pool emitters for persistent on-disk JIT cache.
   void EmitLoadHostSymbol(Register dst, DiskRelocSymbol sym);
   void EmitLoadGuestAddr(Register dst, GuestAddr addr);
@@ -315,7 +338,11 @@ class LiteTranslator {
   void EmitLoadTranslationCacheSlot(Register dst, GuestAddr target_pc);
   void EmitCheckSignalsReloc();
   void EmitDirectDispatchReloc(GuestAddr target_pc, bool check_pending_signals);
+  void EmitIndirectDispatchLookupOnly();
   void EmitIndirectDispatchReloc(Register target);
+  void EmitShadowReturnPush(GuestAddr ret_guest_pc);
+  void EmitShadowReturnDispatch();
+  void EmitIndirectPicDispatch(GuestAddr site_pc);
   void EmitExitGeneratedCodeReloc(Register target);
   void EmitLiteralPool();
 
@@ -336,10 +363,26 @@ class LiteTranslator {
                              Register offset_reg,
                              uint8_t extend_type,
                              uint8_t shift_amount);
+  static Condition InvertCondition(Condition cond) {
+    return static_cast<Condition>(static_cast<uint8_t>(cond) ^ 1u);
+  }
+  void SetLazyFlags(Rv64LazyFlagOp op, Register lhs, Register rhs);
+  void SetLazyLogicFlags(Rv64LazyFlagOp op, Register res);
+  void DiscardLazyFlags();
+  void MaterializeLazyFlags();
+  void EmitMaterializeLazyFlagsForOp(Rv64LazyFlagOp op);
   void EmitEvalCondition(Register dst, Condition cond);
+  void EmitEvalLazyCondition(Register dst, Rv64LazyFlagOp op, Condition cond);
+  void EmitBranchOnLazyCondition(Rv64LazyFlagOp op,
+                                 Condition cond,
+                                 bool invert,
+                                 const Asm::Label& target);
   void EmitPackNzcvAdd(Register lhs, Register rhs, Register res, bool is_64bit);
   void EmitPackNzcvSub(Register lhs, Register rhs, Register res, bool is_64bit);
   void EmitPackNzcvLogic(Register res, bool is_64bit);
+  void EmitPackNzcvAddUnconditional(Register lhs, Register rhs, Register res, bool is_64bit);
+  void EmitPackNzcvSubUnconditional(Register lhs, Register rhs, Register res, bool is_64bit);
+  void EmitPackNzcvLogicUnconditional(Register res, bool is_64bit);
   void EmitDeferredStubs();
 
   static int32_t SimdRegOffset(uint8_t vreg) {
@@ -356,12 +399,17 @@ class LiteTranslator {
   LiteTranslateParams params_;
   uint32_t extra_consumed_bytes_ = 0;
   bool flags_live_ = true;
+  bool merge_fallthrough_ = false;
+  bool side_exit_flags_live_ = true;
+  MemOrderingTag mem_ordering_ = MemOrderingTag::kShared;
+  Rv64LazyFlagOp lazy_flag_op_ = Rv64LazyFlagOp::kNone;
   bool is_region_end_reached_ = false;
   bool success_ = true;
   bool rvv128_enabled_ = false;
   size_t estimated_epilogue_bytes_ = 256;
   std::vector<DeferredFallback> deferred_fallbacks_;
   std::vector<RecoveryStub> recovery_stubs_;
+  std::vector<SideExitStub> side_exits_;
   std::vector<LiteralSlot> literal_slots_;
 };
 

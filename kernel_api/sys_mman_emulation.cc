@@ -33,6 +33,9 @@
 #include "berberis/base/prctl_helpers.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/guest_os_primitives/speculative_smc.h"
+#endif
 #include "berberis/guest_state/guest_addr.h"
 
 namespace berberis {
@@ -79,6 +82,9 @@ void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64
   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
   if (result != MAP_FAILED) {
     UpdateGuestProt(prot, result, length);
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    SpeculativeSmcTracker::GetInstance()->OnGuestMmap(ToGuestAddr(result), length, prot);
+#endif
   }
   // region digitalis - zero .bss partial pages for ELF segment mappings
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
@@ -200,6 +206,9 @@ int MunmapForGuest(void* addr, size_t length) {
 #endif
   // endregion
   GuestMapShadow::GetInstance()->ClearExecutable(ToGuestAddr(addr), length);
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  SpeculativeSmcTracker::GetInstance()->OnGuestMunmap(ToGuestAddr(addr), length);
+#endif
   return munmap(addr, length);
 }
 
@@ -224,6 +233,9 @@ int MprotectForGuest(void* addr, size_t length, int prot) {
   }
 
   UpdateGuestProt(prot, addr, length);
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  SpeculativeSmcTracker::GetInstance()->OnGuestMprotect(ToGuestAddr(addr), length, prot);
+#endif
   return mprotect(addr, length, ToHostProt(prot));
 }
 
@@ -267,6 +279,10 @@ void* MremapForGuest(void* old_addr, size_t old_size, size_t new_size, int flags
 
   if (result != MAP_FAILED) {
     shadow->RemapExecutable(ToGuestAddr(old_addr), old_size, ToGuestAddr(result), new_size);
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    SpeculativeSmcTracker::GetInstance()->OnGuestMremap(
+        ToGuestAddr(old_addr), old_size, ToGuestAddr(result), new_size);
+#endif
   }
   return result;
 }

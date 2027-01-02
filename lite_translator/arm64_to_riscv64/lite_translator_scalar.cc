@@ -20,7 +20,7 @@
 #include <cstring>
 
 #include "berberis/base/checks.h"
-#include "berberis/base/host_rva23_caps.h"
+#include "berberis/device_arch_info/riscv64/capabilities.h"
 #include "berberis/guest_state/guest_state_arch.h"
 
 namespace berberis {
@@ -138,9 +138,625 @@ void LiteTranslator::EmitComputeRegAddress(Register dst,
   as_.Add(dst, base, Rv64RegisterCache::kScratchReg);
 }
 
-// Evaluates ARM64 condition `cond` from canonical 0xC101 `cpu.flags` into `dst` (0 or 1).
-// Uses only `dst` and `kScratchReg` (zero extra ScopedTemps required!).
+void LiteTranslator::SetLazyFlags(Rv64LazyFlagOp op, Register lhs, Register rhs) {
+  if (lhs != Rv64RegisterCache::kLazyFlagLhsReg) {
+    as_.Mv(Rv64RegisterCache::kLazyFlagLhsReg, lhs);
+  }
+  if (rhs != Rv64RegisterCache::kLazyFlagRhsReg) {
+    as_.Mv(Rv64RegisterCache::kLazyFlagRhsReg, rhs);
+  }
+  as_.Li(Rv64RegisterCache::kLazyFlagOpReg, static_cast<int64_t>(op));
+  lazy_flag_op_ = op;
+}
+
+void LiteTranslator::SetLazyLogicFlags(Rv64LazyFlagOp op, Register res) {
+  if (res != Rv64RegisterCache::kLazyFlagLhsReg) {
+    as_.Mv(Rv64RegisterCache::kLazyFlagLhsReg, res);
+  }
+  as_.Li(Rv64RegisterCache::kLazyFlagOpReg, static_cast<int64_t>(op));
+  lazy_flag_op_ = op;
+}
+
+void LiteTranslator::DiscardLazyFlags() {
+  if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
+    as_.Mv(Rv64RegisterCache::kLazyFlagOpReg, as_.zero);
+    lazy_flag_op_ = Rv64LazyFlagOp::kNone;
+  }
+}
+
+void LiteTranslator::EmitMaterializeLazyFlagsForOp(Rv64LazyFlagOp op) {
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
+  switch (op) {
+    case Rv64LazyFlagOp::kAdd64: {
+      ScopedTemp res(&reg_cache_);
+      as_.Add(res, lhs, rhs);
+      EmitPackNzcvAddUnconditional(lhs, rhs, res, /*is_64bit=*/true);
+      break;
+    }
+    case Rv64LazyFlagOp::kAdd32: {
+      ScopedTemp res(&reg_cache_);
+      as_.Addw(res, lhs, rhs);
+      EmitZext32(res, res);
+      EmitPackNzcvAddUnconditional(lhs, rhs, res, /*is_64bit=*/false);
+      break;
+    }
+    case Rv64LazyFlagOp::kSub64: {
+      ScopedTemp res(&reg_cache_);
+      as_.Sub(res, lhs, rhs);
+      EmitPackNzcvSubUnconditional(lhs, rhs, res, /*is_64bit=*/true);
+      break;
+    }
+    case Rv64LazyFlagOp::kSub32: {
+      ScopedTemp res(&reg_cache_);
+      as_.Subw(res, lhs, rhs);
+      EmitZext32(res, res);
+      EmitPackNzcvSubUnconditional(lhs, rhs, res, /*is_64bit=*/false);
+      break;
+    }
+    case Rv64LazyFlagOp::kLogic64:
+      EmitPackNzcvLogicUnconditional(lhs, /*is_64bit=*/true);
+      break;
+    case Rv64LazyFlagOp::kLogic32:
+      EmitPackNzcvLogicUnconditional(lhs, /*is_64bit=*/false);
+      break;
+    case Rv64LazyFlagOp::kNone:
+      return;
+  }
+  as_.Mv(Rv64RegisterCache::kLazyFlagOpReg, as_.zero);
+}
+
+void LiteTranslator::MaterializeLazyFlags() {
+  if (lazy_flag_op_ == Rv64LazyFlagOp::kNone) {
+    return;
+  }
+  EmitMaterializeLazyFlagsForOp(lazy_flag_op_);
+  lazy_flag_op_ = Rv64LazyFlagOp::kNone;
+}
+
+void LiteTranslator::EmitEvalLazyCondition(Register dst, Rv64LazyFlagOp op, Condition cond) {
+  if (cond == Condition::kAl || cond == Condition::kNv) {
+    as_.Li(dst, int64_t{1});
+    return;
+  }
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
+  Register scr = Rv64RegisterCache::kScratchReg;
+
+  if (op == Rv64LazyFlagOp::kSub64 || op == Rv64LazyFlagOp::kSub32) {
+    bool is_64 = (op == Rv64LazyFlagOp::kSub64);
+    switch (cond) {
+      case Condition::kEq:
+        as_.Xor(dst, lhs, rhs);
+        as_.Seqz(dst, dst);
+        return;
+      case Condition::kNe:
+        as_.Xor(dst, lhs, rhs);
+        as_.Snez(dst, dst);
+        return;
+      case Condition::kCs:
+        as_.Sltu(dst, lhs, rhs);
+        as_.Xori(dst, dst, 1);
+        return;
+      case Condition::kCc:
+        as_.Sltu(dst, lhs, rhs);
+        return;
+      case Condition::kHi:
+        as_.Sltu(dst, rhs, lhs);
+        return;
+      case Condition::kLs:
+        as_.Sltu(dst, rhs, lhs);
+        as_.Xori(dst, dst, 1);
+        return;
+      case Condition::kGe:
+      case Condition::kLt:
+      case Condition::kGt:
+      case Condition::kLe: {
+        Register sl = lhs;
+        Register sr = rhs;
+        if (!is_64) {
+          ScopedTemp sl_tmp(&reg_cache_);
+          ScopedTemp sr_tmp(&reg_cache_);
+          EmitSext32(sl_tmp, lhs);
+          EmitSext32(sr_tmp, rhs);
+          if (cond == Condition::kGe) {
+            as_.Slt(dst, sl_tmp, sr_tmp);
+            as_.Xori(dst, dst, 1);
+          } else if (cond == Condition::kLt) {
+            as_.Slt(dst, sl_tmp, sr_tmp);
+          } else if (cond == Condition::kGt) {
+            as_.Slt(dst, sr_tmp, sl_tmp);
+          } else {
+            as_.Slt(dst, sr_tmp, sl_tmp);
+            as_.Xori(dst, dst, 1);
+          }
+          return;
+        }
+        if (cond == Condition::kGe) {
+          as_.Slt(dst, sl, sr);
+          as_.Xori(dst, dst, 1);
+        } else if (cond == Condition::kLt) {
+          as_.Slt(dst, sl, sr);
+        } else if (cond == Condition::kGt) {
+          as_.Slt(dst, sr, sl);
+        } else {
+          as_.Slt(dst, sr, sl);
+          as_.Xori(dst, dst, 1);
+        }
+        return;
+      }
+      case Condition::kMi:
+        if (is_64) {
+          as_.Sub(dst, lhs, rhs);
+        } else {
+          as_.Subw(dst, lhs, rhs);
+        }
+        as_.Srli(dst, dst, 63);
+        return;
+      case Condition::kPl:
+        if (is_64) {
+          as_.Sub(dst, lhs, rhs);
+        } else {
+          as_.Subw(dst, lhs, rhs);
+        }
+        as_.Srli(dst, dst, 63);
+        as_.Xori(dst, dst, 1);
+        return;
+      case Condition::kVs:
+      case Condition::kVc:
+        if (is_64) {
+          as_.Sub(scr, lhs, rhs);
+        } else {
+          as_.Subw(scr, lhs, rhs);
+        }
+        as_.Xor(scr, lhs, scr);
+        as_.Xor(dst, lhs, rhs);
+        as_.And(dst, dst, scr);
+        as_.Srli(dst, dst, is_64 ? 63 : 31);
+        if (!is_64) {
+          as_.Andi(dst, dst, 1);
+        }
+        if (cond == Condition::kVc) {
+          as_.Xori(dst, dst, 1);
+        }
+        return;
+      case Condition::kAl:
+      case Condition::kNv:
+        as_.Li(dst, int64_t{1});
+        return;
+    }
+  }
+
+  if (op == Rv64LazyFlagOp::kLogic64 || op == Rv64LazyFlagOp::kLogic32) {
+    bool is_64 = (op == Rv64LazyFlagOp::kLogic64);
+    switch (cond) {
+      case Condition::kEq:
+        as_.Seqz(dst, lhs);
+        return;
+      case Condition::kNe:
+        as_.Snez(dst, lhs);
+        return;
+      case Condition::kCs:
+      case Condition::kVs:
+      case Condition::kHi:
+        as_.Li(dst, int64_t{0});
+        return;
+      case Condition::kCc:
+      case Condition::kVc:
+      case Condition::kLs:
+        as_.Li(dst, int64_t{1});
+        return;
+      case Condition::kMi:
+      case Condition::kLt:
+        as_.Srli(dst, lhs, is_64 ? 63 : 31);
+        return;
+      case Condition::kPl:
+      case Condition::kGe:
+        as_.Srli(dst, lhs, is_64 ? 63 : 31);
+        as_.Xori(dst, dst, 1);
+        return;
+      case Condition::kGt:
+        if (is_64) {
+          as_.Slt(dst, as_.zero, lhs);
+        } else {
+          EmitSext32(scr, lhs);
+          as_.Slt(dst, as_.zero, scr);
+        }
+        return;
+      case Condition::kLe:
+        if (is_64) {
+          as_.Slt(dst, as_.zero, lhs);
+        } else {
+          EmitSext32(scr, lhs);
+          as_.Slt(dst, as_.zero, scr);
+        }
+        as_.Xori(dst, dst, 1);
+        return;
+      case Condition::kAl:
+      case Condition::kNv:
+        as_.Li(dst, int64_t{1});
+        return;
+    }
+  }
+
+  // kAdd64 / kAdd32.
+  bool is_64 = (op == Rv64LazyFlagOp::kAdd64);
+  switch (cond) {
+    case Condition::kEq:
+      if (is_64) {
+        as_.Add(dst, lhs, rhs);
+      } else {
+        as_.Addw(dst, lhs, rhs);
+      }
+      as_.Seqz(dst, dst);
+      return;
+    case Condition::kNe:
+      if (is_64) {
+        as_.Add(dst, lhs, rhs);
+      } else {
+        as_.Addw(dst, lhs, rhs);
+      }
+      as_.Snez(dst, dst);
+      return;
+    case Condition::kMi:
+      if (is_64) {
+        as_.Add(dst, lhs, rhs);
+      } else {
+        as_.Addw(dst, lhs, rhs);
+      }
+      as_.Srli(dst, dst, 63);
+      return;
+    case Condition::kPl:
+      if (is_64) {
+        as_.Add(dst, lhs, rhs);
+      } else {
+        as_.Addw(dst, lhs, rhs);
+      }
+      as_.Srli(dst, dst, 63);
+      as_.Xori(dst, dst, 1);
+      return;
+    case Condition::kCs:
+    case Condition::kCc:
+      as_.Add(dst, lhs, rhs);
+      if (is_64) {
+        as_.Sltu(dst, dst, lhs);
+      } else {
+        as_.Srli(dst, dst, 32);
+      }
+      if (cond == Condition::kCc) {
+        as_.Xori(dst, dst, 1);
+      }
+      return;
+    case Condition::kHi:
+    case Condition::kLs:
+      as_.Add(scr, lhs, rhs);
+      if (is_64) {
+        as_.Sltu(dst, scr, lhs);
+        as_.Snez(scr, scr);
+      } else {
+        as_.Srli(dst, scr, 32);
+        as_.Addw(scr, scr, as_.zero);
+        as_.Snez(scr, scr);
+      }
+      as_.And(dst, dst, scr);
+      if (cond == Condition::kLs) {
+        as_.Xori(dst, dst, 1);
+      }
+      return;
+    case Condition::kVs:
+    case Condition::kVc: {
+      ScopedTemp res(&reg_cache_);
+      if (is_64) {
+        as_.Add(res, lhs, rhs);
+      } else {
+        as_.Addw(res, lhs, rhs);
+      }
+      as_.Xor(dst, lhs, res);
+      as_.Xor(scr, rhs, res);
+      as_.And(dst, dst, scr);
+      as_.Srli(dst, dst, is_64 ? 63 : 31);
+      if (!is_64) {
+        as_.Andi(dst, dst, 1);
+      }
+      if (cond == Condition::kVc) {
+        as_.Xori(dst, dst, 1);
+      }
+      return;
+    }
+    case Condition::kLt:
+    case Condition::kGe: {
+      ScopedTemp res(&reg_cache_);
+      if (is_64) {
+        as_.Add(res, lhs, rhs);
+      } else {
+        as_.Addw(res, lhs, rhs);
+      }
+      as_.Xor(dst, lhs, res);
+      as_.Xor(scr, rhs, res);
+      as_.And(dst, dst, scr);
+      as_.Xor(dst, dst, res);
+      as_.Srli(dst, dst, is_64 ? 63 : 31);
+      if (!is_64) {
+        as_.Andi(dst, dst, 1);
+      }
+      if (cond == Condition::kGe) {
+        as_.Xori(dst, dst, 1);
+      }
+      return;
+    }
+    case Condition::kGt:
+    case Condition::kLe: {
+      ScopedTemp res(&reg_cache_);
+      if (is_64) {
+        as_.Add(res, lhs, rhs);
+      } else {
+        as_.Addw(res, lhs, rhs);
+      }
+      as_.Xor(dst, lhs, res);
+      as_.Xor(scr, rhs, res);
+      as_.And(dst, dst, scr);
+      as_.Xor(dst, dst, res);
+      as_.Srli(dst, dst, is_64 ? 63 : 31);
+      if (!is_64) {
+        as_.Andi(dst, dst, 1);
+      }
+      as_.Seqz(scr, res);
+      as_.Or(dst, dst, scr);
+      if (cond == Condition::kGt) {
+        as_.Xori(dst, dst, 1);
+      }
+      return;
+    }
+    case Condition::kAl:
+    case Condition::kNv:
+      as_.Li(dst, int64_t{1});
+      return;
+  }
+}
+
+void LiteTranslator::EmitBranchOnLazyCondition(Rv64LazyFlagOp op,
+                                               Condition cond,
+                                               bool invert,
+                                               const Asm::Label& target) {
+  if (cond == Condition::kAl || cond == Condition::kNv) {
+    if (!invert) {
+      as_.Jal(as_.zero, target);
+    }
+    return;
+  }
+  if (invert) {
+    cond = InvertCondition(cond);
+  }
+
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
+  Register scr = Rv64RegisterCache::kScratchReg;
+
+  if (op == Rv64LazyFlagOp::kSub64 || op == Rv64LazyFlagOp::kSub32) {
+    bool is_64 = (op == Rv64LazyFlagOp::kSub64);
+    switch (cond) {
+      case Condition::kEq:
+        as_.Beq(lhs, rhs, target);
+        return;
+      case Condition::kNe:
+        as_.Bne(lhs, rhs, target);
+        return;
+      case Condition::kCs:
+        as_.Bgeu(lhs, rhs, target);
+        return;
+      case Condition::kCc:
+        as_.Bltu(lhs, rhs, target);
+        return;
+      case Condition::kHi:
+        as_.Bltu(rhs, lhs, target);
+        return;
+      case Condition::kLs:
+        as_.Bgeu(rhs, lhs, target);
+        return;
+      case Condition::kGe:
+      case Condition::kLt:
+      case Condition::kGt:
+      case Condition::kLe: {
+        if (!is_64) {
+          ScopedTemp sl(&reg_cache_);
+          ScopedTemp sr(&reg_cache_);
+          EmitSext32(sl, lhs);
+          EmitSext32(sr, rhs);
+          if (cond == Condition::kGe) {
+            as_.Bge(sl, sr, target);
+          } else if (cond == Condition::kLt) {
+            as_.Blt(sl, sr, target);
+          } else if (cond == Condition::kGt) {
+            as_.Blt(sr, sl, target);
+          } else {
+            as_.Bge(sr, sl, target);
+          }
+          return;
+        }
+        if (cond == Condition::kGe) {
+          as_.Bge(lhs, rhs, target);
+        } else if (cond == Condition::kLt) {
+          as_.Blt(lhs, rhs, target);
+        } else if (cond == Condition::kGt) {
+          as_.Blt(rhs, lhs, target);
+        } else {
+          as_.Bge(rhs, lhs, target);
+        }
+        return;
+      }
+      case Condition::kMi:
+        if (is_64) {
+          as_.Sub(scr, lhs, rhs);
+        } else {
+          as_.Subw(scr, lhs, rhs);
+        }
+        as_.Bltz(scr, target);
+        return;
+      case Condition::kPl:
+        if (is_64) {
+          as_.Sub(scr, lhs, rhs);
+        } else {
+          as_.Subw(scr, lhs, rhs);
+        }
+        as_.Bgez(scr, target);
+        return;
+      case Condition::kVs:
+      case Condition::kVc: {
+        ScopedTemp tmp(&reg_cache_);
+        if (is_64) {
+          as_.Sub(scr, lhs, rhs);
+        } else {
+          as_.Subw(scr, lhs, rhs);
+        }
+        as_.Xor(scr, lhs, scr);
+        as_.Xor(tmp, lhs, rhs);
+        as_.And(scr, scr, tmp);
+        if (!is_64) {
+          EmitSext32(scr, scr);
+        }
+        if (cond == Condition::kVs) {
+          as_.Bltz(scr, target);
+        } else {
+          as_.Bgez(scr, target);
+        }
+        return;
+      }
+      case Condition::kAl:
+      case Condition::kNv:
+        as_.Jal(as_.zero, target);
+        return;
+    }
+  }
+
+  if (op == Rv64LazyFlagOp::kLogic64 || op == Rv64LazyFlagOp::kLogic32) {
+    bool is_64 = (op == Rv64LazyFlagOp::kLogic64);
+    switch (cond) {
+      case Condition::kEq:
+        as_.Beqz(lhs, target);
+        return;
+      case Condition::kNe:
+        as_.Bnez(lhs, target);
+        return;
+      case Condition::kCs:
+      case Condition::kVs:
+      case Condition::kHi:
+        return;  // Never taken.
+      case Condition::kCc:
+      case Condition::kVc:
+      case Condition::kLs:
+        as_.Jal(as_.zero, target);
+        return;
+      case Condition::kMi:
+      case Condition::kLt:
+        if (is_64) {
+          as_.Bltz(lhs, target);
+        } else {
+          EmitSext32(scr, lhs);
+          as_.Bltz(scr, target);
+        }
+        return;
+      case Condition::kPl:
+      case Condition::kGe:
+        if (is_64) {
+          as_.Bgez(lhs, target);
+        } else {
+          EmitSext32(scr, lhs);
+          as_.Bgez(scr, target);
+        }
+        return;
+      case Condition::kGt:
+        if (is_64) {
+          as_.Blt(as_.zero, lhs, target);
+        } else {
+          EmitSext32(scr, lhs);
+          as_.Blt(as_.zero, scr, target);
+        }
+        return;
+      case Condition::kLe:
+        if (is_64) {
+          as_.Bge(as_.zero, lhs, target);
+        } else {
+          EmitSext32(scr, lhs);
+          as_.Bge(as_.zero, scr, target);
+        }
+        return;
+      case Condition::kAl:
+      case Condition::kNv:
+        as_.Jal(as_.zero, target);
+        return;
+    }
+  }
+
+  // kAdd64 / kAdd32.
+  bool is_64 = (op == Rv64LazyFlagOp::kAdd64);
+  switch (cond) {
+    case Condition::kEq:
+      if (is_64) {
+        as_.Add(scr, lhs, rhs);
+      } else {
+        as_.Addw(scr, lhs, rhs);
+      }
+      as_.Beqz(scr, target);
+      return;
+    case Condition::kNe:
+      if (is_64) {
+        as_.Add(scr, lhs, rhs);
+      } else {
+        as_.Addw(scr, lhs, rhs);
+      }
+      as_.Bnez(scr, target);
+      return;
+    case Condition::kMi:
+      if (is_64) {
+        as_.Add(scr, lhs, rhs);
+      } else {
+        as_.Addw(scr, lhs, rhs);
+      }
+      as_.Bltz(scr, target);
+      return;
+    case Condition::kPl:
+      if (is_64) {
+        as_.Add(scr, lhs, rhs);
+      } else {
+        as_.Addw(scr, lhs, rhs);
+      }
+      as_.Bgez(scr, target);
+      return;
+    case Condition::kCs:
+      as_.Add(scr, lhs, rhs);
+      if (is_64) {
+        as_.Bltu(scr, lhs, target);
+      } else {
+        as_.Srli(scr, scr, 32);
+        as_.Bnez(scr, target);
+      }
+      return;
+    case Condition::kCc:
+      as_.Add(scr, lhs, rhs);
+      if (is_64) {
+        as_.Bgeu(scr, lhs, target);
+      } else {
+        as_.Srli(scr, scr, 32);
+        as_.Beqz(scr, target);
+      }
+      return;
+    default: {
+      ScopedTemp cond_val(&reg_cache_);
+      EmitEvalLazyCondition(cond_val, op, cond);
+      as_.Bnez(cond_val, target);
+      return;
+    }
+  }
+}
+
+// Evaluates ARM64 condition `cond` into `dst` (0 or 1).
+// Uses register-held lazy flags directly when active; otherwise reads canonical
+// 0xC101 `cpu.flags`.
 void LiteTranslator::EmitEvalCondition(Register dst, Condition cond) {
+  if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
+    EmitEvalLazyCondition(dst, lazy_flag_op_, cond);
+    return;
+  }
   if (cond == Condition::kAl || cond == Condition::kNv) {
     as_.Li(dst, int64_t{1});
     return;
@@ -234,13 +850,10 @@ void LiteTranslator::EmitEvalCondition(Register dst, Condition cond) {
   }
 }
 
-// Packs NZCV into canonical 0xC101 (N=bit15, Z=bit14, C=bit8, V=bit0) for ADD (res = lhs + rhs).
-// Precondition: for 32-bit, lhs, rhs, res are already zero-extended to 64 bits (upper 32 bits = 0).
-// Uses only 1 ScopedTemp + kScratchReg.
-void LiteTranslator::EmitPackNzcvAdd(Register lhs, Register rhs, Register res, bool is_64bit) {
-  if (!flags_live_) {
-    return;
-  }
+void LiteTranslator::EmitPackNzcvAddUnconditional(Register lhs,
+                                                  Register rhs,
+                                                  Register res,
+                                                  bool is_64bit) {
   ScopedTemp flags(&reg_cache_);
   Register scr = Rv64RegisterCache::kScratchReg;
 
@@ -271,14 +884,17 @@ void LiteTranslator::EmitPackNzcvAdd(Register lhs, Register rhs, Register res, b
                  .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
 }
 
-// Packs NZCV into canonical 0xC101 for SUB (res = lhs - rhs).
-// ARM64 SUB carry = !borrow = (lhs >= rhs) unsigned = 1 - (lhs < rhs).
-// Precondition: for 32-bit, lhs, rhs, res are already zero-extended to 64 bits.
-// Uses only 1 ScopedTemp + kScratchReg.
-void LiteTranslator::EmitPackNzcvSub(Register lhs, Register rhs, Register res, bool is_64bit) {
+void LiteTranslator::EmitPackNzcvAdd(Register lhs, Register rhs, Register res, bool is_64bit) {
   if (!flags_live_) {
     return;
   }
+  EmitPackNzcvAddUnconditional(lhs, rhs, res, is_64bit);
+}
+
+void LiteTranslator::EmitPackNzcvSubUnconditional(Register lhs,
+                                                  Register rhs,
+                                                  Register res,
+                                                  bool is_64bit) {
   ScopedTemp flags(&reg_cache_);
   Register scr = Rv64RegisterCache::kScratchReg;
 
@@ -310,11 +926,14 @@ void LiteTranslator::EmitPackNzcvSub(Register lhs, Register rhs, Register res, b
                  .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
 }
 
-// Packs NZCV into canonical 0xC101 for logical ops (ANDS/BICS/TST): C=0, V=0.
-void LiteTranslator::EmitPackNzcvLogic(Register res, bool is_64bit) {
+void LiteTranslator::EmitPackNzcvSub(Register lhs, Register rhs, Register res, bool is_64bit) {
   if (!flags_live_) {
     return;
   }
+  EmitPackNzcvSubUnconditional(lhs, rhs, res, is_64bit);
+}
+
+void LiteTranslator::EmitPackNzcvLogicUnconditional(Register res, bool is_64bit) {
   ScopedTemp flags(&reg_cache_);
   Register scr = Rv64RegisterCache::kScratchReg;
 
@@ -327,6 +946,13 @@ void LiteTranslator::EmitPackNzcvLogic(Register res, bool is_64bit) {
 
   as_.Sh(flags, {.base = Rv64RegisterCache::kStateReg,
                  .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
+}
+
+void LiteTranslator::EmitPackNzcvLogic(Register res, bool is_64bit) {
+  if (!flags_live_) {
+    return;
+  }
+  EmitPackNzcvLogicUnconditional(res, is_64bit);
 }
 
 LiteTranslator::Register LiteTranslator::AddImm(Register src, int64_t imm) {
@@ -342,6 +968,9 @@ LiteTranslator::Register LiteTranslator::AddSubImm(bool is_sub,
                                                    uint32_t imm) {
   Register res = reg_cache_.AllocTemp();
   if (!set_flags || !flags_live_) {
+    if (set_flags) {
+      DiscardLazyFlags();
+    }
     int64_t simm = is_sub ? -static_cast<int64_t>(imm) : static_cast<int64_t>(imm);
     if (is_64bit) {
       if (simm >= -2048 && simm <= 2047) {
@@ -362,8 +991,8 @@ LiteTranslator::Register LiteTranslator::AddSubImm(bool is_sub,
     return res;
   }
 
-  ScopedTemp lhs(&reg_cache_);
-  ScopedTemp rhs(&reg_cache_);
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
   if (is_64bit) {
     as_.Mv(lhs, src);
   } else {
@@ -378,7 +1007,7 @@ LiteTranslator::Register LiteTranslator::AddSubImm(bool is_sub,
       as_.Subw(res, lhs, rhs);
       EmitZext32(res, res);
     }
-    EmitPackNzcvSub(lhs, rhs, res, is_64bit);
+    SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32, lhs, rhs);
   } else {
     if (is_64bit) {
       as_.Add(res, lhs, rhs);
@@ -386,7 +1015,7 @@ LiteTranslator::Register LiteTranslator::AddSubImm(bool is_sub,
       as_.Addw(res, lhs, rhs);
       EmitZext32(res, res);
     }
-    EmitPackNzcvAdd(lhs, rhs, res, is_64bit);
+    SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kAdd64 : Rv64LazyFlagOp::kAdd32, lhs, rhs);
   }
   return res;
 }
@@ -404,74 +1033,50 @@ LiteTranslator::Register LiteTranslator::AddSubImmTags(bool /*is_sub*/,
 
 void LiteTranslator::CompareImm(bool is_64bit, Register src, uint32_t imm) {
   if (!flags_live_) {
+    DiscardLazyFlags();
     return;
   }
-  // Note: SemanticsPlayer may pass `0u - imm` (which is a negative 32-bit int
-  // when CMN #k is lowered to CompareImm). Wait: CMN #k (k != 0) computes
-  // `src + k` (NOT `src - (-k)` for 64-bit unsigned carry if sign-extended)!
-  // Check: in ARM64, CMN Xn, #k sets C = carry_out(Xn + k) = (Xn + k < Xn).
-  // For CMP Xn, #(-k) in 64-bit, `0u - k` as uint32_t is `0xFFFF_FFFF - k + 1`,
-  // which is NOT `-k` in 64-bit! Let's decode `is_sub` directly from the
-  // instruction word at `pc_` (bit 30: 1 = SUBS/CMP, 0 = ADDS/CMN) so both
-  // 32-bit and 64-bit CMN/CMP are 100% bit-exact!
   uint32_t insn = 0;
   std::memcpy(&insn, ToHostAddr<const void>(pc_), sizeof(insn));
   bool is_sub = ((insn >> 30) & 1u) != 0;
   uint32_t real_imm = is_sub ? imm : (0u - imm);
 
-  ScopedTemp lhs(&reg_cache_);
-  ScopedTemp rhs(&reg_cache_);
-  ScopedTemp res(&reg_cache_);
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
   if (is_64bit) {
     as_.Mv(lhs, src);
   } else {
     EmitZext32(lhs, src);
   }
   as_.Li(rhs, static_cast<int64_t>(static_cast<uint64_t>(real_imm)));
-  if (is_sub) {
-    if (is_64bit) {
-      as_.Sub(res, lhs, rhs);
-    } else {
-      as_.Subw(res, lhs, rhs);
-      EmitZext32(res, res);
-    }
-    EmitPackNzcvSub(lhs, rhs, res, is_64bit);
-  } else {
-    if (is_64bit) {
-      as_.Add(res, lhs, rhs);
-    } else {
-      as_.Addw(res, lhs, rhs);
-      EmitZext32(res, res);
-    }
-    EmitPackNzcvAdd(lhs, rhs, res, is_64bit);
-  }
+  Rv64LazyFlagOp op = is_sub ? (is_64bit ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32)
+                             : (is_64bit ? Rv64LazyFlagOp::kAdd64 : Rv64LazyFlagOp::kAdd32);
+  SetLazyFlags(op, lhs, rhs);
 }
 
 void LiteTranslator::CompareReg(bool is_64bit, Register src1, Register src2) {
   if (!flags_live_) {
+    DiscardLazyFlags();
     return;
   }
-  ScopedTemp lhs(&reg_cache_);
-  ScopedTemp rhs(&reg_cache_);
-  ScopedTemp res(&reg_cache_);
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
   if (is_64bit) {
     as_.Mv(lhs, src1);
     as_.Mv(rhs, src2);
-    as_.Sub(res, lhs, rhs);
   } else {
     EmitZext32(lhs, src1);
     EmitZext32(rhs, src2);
-    as_.Subw(res, lhs, rhs);
-    EmitZext32(res, res);
   }
-  EmitPackNzcvSub(lhs, rhs, res, is_64bit);
+  SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32, lhs, rhs);
 }
 
 void LiteTranslator::TestBits(bool is_64bit, Register src, uint64_t imm) {
   if (!flags_live_) {
+    DiscardLazyFlags();
     return;
   }
-  ScopedTemp res(&reg_cache_);
+  Register res = Rv64RegisterCache::kLazyFlagLhsReg;
   uint64_t mask = is_64bit ? imm : (imm & 0xffff'ffffULL);
   int64_t simm = static_cast<int64_t>(mask);
   if (simm >= -2048 && simm <= 2047) {
@@ -483,7 +1088,7 @@ void LiteTranslator::TestBits(bool is_64bit, Register src, uint64_t imm) {
   if (!is_64bit) {
     EmitZext32(res, res);
   }
-  EmitPackNzcvLogic(res, is_64bit);
+  SetLazyLogicFlags(is_64bit ? Rv64LazyFlagOp::kLogic64 : Rv64LazyFlagOp::kLogic32, res);
 }
 
 LiteTranslator::Register LiteTranslator::LogicalImm(LogicalImmOpcode opcode,
@@ -527,7 +1132,11 @@ LiteTranslator::Register LiteTranslator::LogicalImm(LogicalImmOpcode opcode,
     EmitZext32(res, res);
   }
   if (opcode == LogicalImmOpcode::kAnds) {
-    EmitPackNzcvLogic(res, is_64bit);
+    if (flags_live_) {
+      SetLazyLogicFlags(is_64bit ? Rv64LazyFlagOp::kLogic64 : Rv64LazyFlagOp::kLogic32, res);
+    } else {
+      DiscardLazyFlags();
+    }
   }
   return res;
 }
@@ -607,7 +1216,11 @@ LiteTranslator::Register LiteTranslator::LogicalShiftedReg(LogicalShiftedRegOpco
     EmitZext32(res, res);
   }
   if (opcode == LogicalShiftedRegOpcode::kAnds) {
-    EmitPackNzcvLogic(res, is_64bit);
+    if (flags_live_) {
+      SetLazyLogicFlags(is_64bit ? Rv64LazyFlagOp::kLogic64 : Rv64LazyFlagOp::kLogic32, res);
+    } else {
+      DiscardLazyFlags();
+    }
   }
   return res;
 }
@@ -619,6 +1232,24 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
                                                           Register src2,
                                                           ShiftType shift_type,
                                                           uint8_t shift_amount) {
+  // Zba peephole combine: ADD Xd, Xn, Xm, LSL #{1,2,3} -> sh{1,2,3}add Xd, Xm, Xn.
+  if (!is_sub && is_64bit && (!set_flags || !flags_live_) && shift_type == ShiftType::kLsl &&
+      shift_amount >= 1 && shift_amount <= 3 &&
+      device_arch_info::GetRiscv64Capabilities().has_zba) {
+    if (set_flags) {
+      DiscardLazyFlags();
+    }
+    Register res = reg_cache_.AllocTemp();
+    if (shift_amount == 1) {
+      as_.Sh1add(res, src2, src1);
+    } else if (shift_amount == 2) {
+      as_.Sh2add(res, src2, src1);
+    } else {
+      as_.Sh3add(res, src2, src1);
+    }
+    return res;
+  }
+
   Register res = reg_cache_.AllocTemp();
   Register rhs = Rv64RegisterCache::kScratchReg;
   if (shift_amount == 0) {
@@ -661,6 +1292,9 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
   }
 
   if (!set_flags || !flags_live_) {
+    if (set_flags) {
+      DiscardLazyFlags();
+    }
     if (is_sub) {
       if (is_64bit) {
         as_.Sub(res, src1, rhs);
@@ -679,9 +1313,9 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
     return res;
   }
 
-  // Flag-setting path: preserve zero-extended lhs/rhs without exhausting 6-temp pool.
-  ScopedTemp lhs(&reg_cache_);
-  ScopedTemp rhs_saved(&reg_cache_);
+  // Flag-setting path: save zero-extended operands into dedicated lazy-flag regs.
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs_saved = Rv64RegisterCache::kLazyFlagRhsReg;
   if (is_64bit) {
     as_.Mv(lhs, src1);
   } else {
@@ -696,7 +1330,7 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
       as_.Subw(res, lhs, rhs_saved);
       EmitZext32(res, res);
     }
-    EmitPackNzcvSub(lhs, rhs_saved, res, is_64bit);
+    SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32, lhs, rhs_saved);
   } else {
     if (is_64bit) {
       as_.Add(res, lhs, rhs_saved);
@@ -704,7 +1338,7 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
       as_.Addw(res, lhs, rhs_saved);
       EmitZext32(res, res);
     }
-    EmitPackNzcvAdd(lhs, rhs_saved, res, is_64bit);
+    SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kAdd64 : Rv64LazyFlagOp::kAdd32, lhs, rhs_saved);
   }
   return res;
 }
@@ -724,6 +1358,9 @@ LiteTranslator::Register LiteTranslator::AddSubExtendedReg(bool is_sub,
   }
 
   if (!set_flags || !flags_live_) {
+    if (set_flags) {
+      DiscardLazyFlags();
+    }
     if (is_sub) {
       if (is_64bit) {
         as_.Sub(res, src1, rhs);
@@ -742,8 +1379,8 @@ LiteTranslator::Register LiteTranslator::AddSubExtendedReg(bool is_sub,
     return res;
   }
 
-  ScopedTemp lhs(&reg_cache_);
-  ScopedTemp rhs_saved(&reg_cache_);
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs_saved = Rv64RegisterCache::kLazyFlagRhsReg;
   if (is_64bit) {
     as_.Mv(lhs, src1);
   } else {
@@ -758,7 +1395,7 @@ LiteTranslator::Register LiteTranslator::AddSubExtendedReg(bool is_sub,
       as_.Subw(res, lhs, rhs_saved);
       EmitZext32(res, res);
     }
-    EmitPackNzcvSub(lhs, rhs_saved, res, is_64bit);
+    SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32, lhs, rhs_saved);
   } else {
     if (is_64bit) {
       as_.Add(res, lhs, rhs_saved);
@@ -766,7 +1403,7 @@ LiteTranslator::Register LiteTranslator::AddSubExtendedReg(bool is_sub,
       as_.Addw(res, lhs, rhs_saved);
       EmitZext32(res, res);
     }
-    EmitPackNzcvAdd(lhs, rhs_saved, res, is_64bit);
+    SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kAdd64 : Rv64LazyFlagOp::kAdd32, lhs, rhs_saved);
   }
   return res;
 }
@@ -776,6 +1413,9 @@ LiteTranslator::Register LiteTranslator::AddSubWithCarry(Register src1,
                                                          bool is_64bit,
                                                          bool is_sub,
                                                          bool set_flags) {
+  // Materialize any pending lazy flags before reading C (and before allocating
+  // local temps, preserving the 6-register scratch pool invariant).
+  MaterializeLazyFlags();
   // ARM64 ADC/SBC semantics (AddWithCarry(op1, op2, carry_in)):
   //   ADC: op2 = src2,  carry_in = C
   //   SBC: op2 = ~src2, carry_in = C  (since a - b - !C == a + ~b + C)
@@ -1037,11 +1677,12 @@ LiteTranslator::Register LiteTranslator::ConditionalSelect(ConditionalSelectOpco
                                                            Register src1,
                                                            Register src2,
                                                            Condition cond) {
-  Register dst = reg_cache_.AllocTemp();
-  if (HostRva23Caps().zicond) {
+  if (device_arch_info::GetRiscv64Capabilities().has_zicond) {
+    // Evaluate condition BEFORE allocating dst/false_val so peak temp usage stays <= 5.
     ScopedTemp cond_reg(&reg_cache_);
-    ScopedTemp false_val(&reg_cache_);
     EmitEvalCondition(cond_reg, cond);
+    Register dst = reg_cache_.AllocTemp();
+    ScopedTemp false_val(&reg_cache_);
     switch (opcode) {
       case ConditionalSelectOpcode::kCsel:
         as_.Mv(false_val, src2);
@@ -1067,9 +1708,15 @@ LiteTranslator::Register LiteTranslator::ConditionalSelect(ConditionalSelectOpco
 
   auto* done = as_.MakeLabel();
   auto* take_false = as_.MakeLabel();
+  Register dst = reg_cache_.AllocTemp();
 
-  EmitEvalCondition(dst, cond);
-  as_.Beqz(dst, *take_false);
+  if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
+    // Fuse directly into native RV64 branch without packing NZCV.
+    EmitBranchOnLazyCondition(lazy_flag_op_, cond, /*invert=*/true, *take_false);
+  } else {
+    EmitEvalCondition(dst, cond);
+    as_.Beqz(dst, *take_false);
+  }
 
   // True branch: dst = src1.
   if (is_64bit) {
@@ -1109,8 +1756,10 @@ void LiteTranslator::ConditionalCompare(bool is_neg,
                                         Condition cond,
                                         uint8_t nzcv) {
   if (!flags_live_) {
+    DiscardLazyFlags();
     return;
   }
+  MaterializeLazyFlags();
   auto* cond_false = as_.MakeLabel();
   auto* done = as_.MakeLabel();
 
@@ -1566,7 +2215,9 @@ void LiteTranslator::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a
   if (args.op == Op::kLdar) {
     ScopedTemp dst(&reg_cache_);
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    if (HostRva23Caps().zalasr) {
+    const bool elide_acquire_fence =
+        (mem_ordering_ == MemOrderingTag::kNoFence || mem_ordering_ == MemOrderingTag::kHardwareTso);
+    if (!elide_acquire_fence && device_arch_info::GetRiscv64Capabilities().has_zalasr) {
       switch (args.size) {
         case 0:
           as_.LbAq(dst, base);
@@ -1599,7 +2250,9 @@ void LiteTranslator::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a
           as_.Ld(dst, {.base = base, .disp = 0});
           break;
       }
-      as_.Fence(0b1111, 0b1111);
+      if (!elide_acquire_fence) {
+        as_.Fence(0b1111, 0b1111);
+      }
     }
     if (args.rt != 31) {
       SetReg(args.rt, dst);
@@ -1609,7 +2262,24 @@ void LiteTranslator::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a
 
   if (args.op == Op::kStlr) {
     Register val = (args.rt == 31) ? as_.zero : GetReg(args.rt);
-    if (HostRva23Caps().zalasr) {
+    if (mem_ordering_ == MemOrderingTag::kNoFence) {
+      // Proven non-escaping private stack slot in RVWMO mode: NO_FENCE.
+      as_.SetRecoveryPoint(MakeRecoveryLabel());
+      switch (args.size) {
+        case 0:
+          as_.Sb(val, {.base = base, .disp = 0});
+          break;
+        case 1:
+          as_.Sh(val, {.base = base, .disp = 0});
+          break;
+        case 2:
+          as_.Sw(val, {.base = base, .disp = 0});
+          break;
+        case 3:
+          as_.Sd(val, {.base = base, .disp = 0});
+          break;
+      }
+    } else if (device_arch_info::GetRiscv64Capabilities().has_zalasr) {
       as_.SetRecoveryPoint(MakeRecoveryLabel());
       switch (args.size) {
         case 0:
@@ -1626,7 +2296,12 @@ void LiteTranslator::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a
           break;
       }
     } else {
-      as_.Fence(0b1111, 0b1111);
+      // Under hardware TSO (Ssdtso/Ztso), prior loads/stores are already ordered
+      // before this store, so elide the leading fence; keep trailing fence for
+      // RCsc Store->Load ordering before subsequent LDAR.
+      if (mem_ordering_ != MemOrderingTag::kHardwareTso) {
+        as_.Fence(0b1111, 0b1111);
+      }
       as_.SetRecoveryPoint(MakeRecoveryLabel());
       switch (args.size) {
         case 0:
@@ -1651,7 +2326,7 @@ void LiteTranslator::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& a
   // Native RV64A LSE atomics for 32-bit and 64-bit.
   if (is_32 || is_64) {
     Asm::AqRl ord = Asm::AqRl::kAqRl;
-    if (!args.acquire && !args.release) {
+    if (mem_ordering_ == MemOrderingTag::kNoFence || (!args.acquire && !args.release)) {
       ord = Asm::AqRl::kNone;
     } else if (args.acquire && !args.release) {
       ord = Asm::AqRl::kAq;

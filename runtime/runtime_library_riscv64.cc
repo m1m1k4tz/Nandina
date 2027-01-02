@@ -117,8 +117,9 @@ extern "C" {
       // Set state pointer.
       "mv fp, a0\n"  // kStateRegister, kOmitFramePointer
 
-      // Set pinned guest TPIDR_EL0 (s1) and insn_addr (s11).
+      // Set pinned guest TPIDR_EL0 (s1), clear lazy-flag tag (s8), and load insn_addr (s11).
       "ld s1, %[Tls](fp)\n"
+      "mv s8, zero\n"
       "ld s11, %[InsnAddr](fp)\n"
       // Set kInsideGeneratedCode residence.
       "li t1, %[InsideGeneratedCode]\n"
@@ -151,8 +152,9 @@ extern "C" {
       "call berberis_GetDispatchAddress@plt\n"
       "mv t1, a0\n"
 
-      // Reload pinned guest TPIDR_EL0 (s1) and insn_addr (s11).
+      // Reload pinned guest TPIDR_EL0 (s1), clear lazy-flag tag (s8), and reload insn_addr (s11).
       "ld s1, %[Tls](fp)\n"
+      "mv s8, zero\n"
       "ld s11, %[InsnAddr](fp)\n"
       // Set kInsideGeneratedCode residence.
       "li t0, %[InsideGeneratedCode]\n"

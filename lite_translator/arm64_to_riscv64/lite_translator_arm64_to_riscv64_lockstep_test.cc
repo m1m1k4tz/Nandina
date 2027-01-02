@@ -16,6 +16,8 @@
 
 #include "gtest/gtest.h"
 
+#include <sys/mman.h>
+
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +26,9 @@
 #include <vector>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/device_arch_info/riscv64/capabilities.h"
+#include "berberis/guest_abi/function_wrappers.h"
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/guest_state/guest_state_arch.h"
@@ -33,6 +38,7 @@
 #include "berberis/runtime/berberis.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_code.h"
+#include "berberis/runtime_primitives/indirect_branch_pic.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "lite_translator/arm64_to_riscv64/lite_translator.h"
@@ -806,6 +812,759 @@ TEST(LiteTranslatorRv64LockstepTest, IcIvauAndIsbSelfModifyingCode) {
 
   cache->InvalidateGuestRange(pc_a, pc_a + sizeof(target_a));
   cache->InvalidateGuestRange(pc_b, pc_b + sizeof(target_b));
+}
+
+constexpr uint32_t EncMrsNzcv(uint8_t rt) {
+  return 0xd53b'4200u | (rt & 0x1fu);
+}
+
+constexpr uint32_t EncMsrNzcv(uint8_t rt) {
+  return 0xd51b'4200u | (rt & 0x1fu);
+}
+
+constexpr uint32_t EncCondCmpImm(bool sf, bool op, uint8_t imm5, uint8_t cond, uint8_t rn,
+                                 uint8_t nzcv) {
+  return (uint32_t{sf} << 31) | (uint32_t{op} << 30) | (0b111010010u << 21) |
+         (uint32_t{imm5 & 0x1fu} << 16) | (uint32_t{cond & 0xfu} << 12) | (1u << 11) |
+         (uint32_t{rn} << 5) | (nzcv & 0xfu);
+}
+
+// Helper: check if emitted RV64 MachineCode contains a Zicond czero.{eqz,nez} instruction.
+bool MachineCodeContainsZicond(const MachineCode& mc) {
+  const uint8_t* bytes = mc.AddrAs<const uint8_t>(0);
+  size_t size = mc.install_size();
+  for (size_t off = 0; off + 4 <= size; off += 4) {
+    uint32_t insn = 0;
+    std::memcpy(&insn, bytes + off, sizeof(insn));
+    // czero.eqz: funct7=0000111, funct3=101, opcode=0110011
+    // czero.nez: funct7=0000111, funct3=111, opcode=0110011
+    uint32_t opcode = insn & 0x7fu;
+    uint32_t funct3 = (insn >> 12) & 0x7u;
+    uint32_t funct7 = (insn >> 25) & 0x7fu;
+    if (opcode == 0x33u && funct7 == 0x07u && (funct3 == 0x5u || funct3 == 0x7u)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Helper: check if emitted RV64 MachineCode stores to ThreadState::cpu.flags (`sh rs, off(fp)`).
+bool MachineCodeStoresCpuFlags(const MachineCode& mc) {
+  const uint8_t* bytes = mc.AddrAs<const uint8_t>(0);
+  size_t size = mc.install_size();
+  const int32_t flags_off = static_cast<int32_t>(offsetof(ThreadState, cpu.flags));
+  for (size_t off = 0; off + 4 <= size; off += 4) {
+    uint32_t insn = 0;
+    std::memcpy(&insn, bytes + off, sizeof(insn));
+    uint32_t opcode = insn & 0x7fu;
+    uint32_t funct3 = (insn >> 12) & 0x7u;
+    uint32_t rs1 = (insn >> 15) & 0x1fu;
+    if (opcode == 0x23u && funct3 == 0x1u && rs1 == 8u) {  // sh *, imm(fp/s0)
+      int32_t imm = static_cast<int32_t>(((insn >> 7) & 0x1fu) | (((insn >> 25) & 0x7fu) << 5));
+      if (imm & 0x800) {
+        imm |= ~0xfff;
+      }
+      if (imm == flags_off) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+TEST(LiteTranslatorRv64LockstepTest, LazyNzcvSignedOverflowAndAllConditions) {
+  const uint64_t kPairs[][2] = {
+      {0x8000'0000'0000'0000ULL, 1ULL},                    // 64-bit signed sub underflow (V=1, C=1, N=0)
+      {0x7fff'ffff'ffff'ffffULL, 0xffff'ffff'ffff'ffffULL},  // 64-bit signed sub overflow (V=1, C=0, N=1)
+      {0x7fff'ffff'ffff'ffffULL, 1ULL},                    // 64-bit signed add overflow (V=1, N=1)
+      {0x8000'0000ULL, 1ULL},                              // 32-bit signed sub underflow (V=1)
+      {0x7fff'ffffULL, 1ULL},                              // 32-bit signed add overflow (V=1)
+      {0ULL, 0ULL},                                        // Z=1
+      {0ULL, 1ULL},                                        // N=1, C=0 on sub
+      {5ULL, 5ULL},                                        // Z=1, C=1 on sub
+      {0xffff'ffff'ffff'ffffULL, 1ULL},                    // C=1, Z=1 on add
+      {0x0000'0000'8000'0000ULL, 0x0000'0000'8000'0000ULL},  // 32-bit add carry+overflow+zero
+  };
+
+  for (bool is_64 : {true, false}) {
+    for (const auto& pair : kPairs) {
+      ThreadState init{};
+      PopulateInitialState(&init, pair[0] ^ (pair[1] << 3) ^ (is_64 ? 1u : 2u));
+      init.cpu.x[0] = pair[0];
+      init.cpu.x[1] = pair[1];
+      init.cpu.x[2] = 0x1111'2222'3333'4444ULL;
+      init.cpu.x[3] = 0x5555'6666'7777'8888ULL;
+
+      // Test all 14 non-trivial ARM64 conditions for SUBS (CMP), ADDS (CMN), and ANDS (TST)
+      // with intervening non-flag ALU instructions so lazy flags live across instructions.
+      for (uint8_t cond = 0; cond < 14; ++cond) {
+        // 1) SUBS + intervening ADD + CSEL/CSINC/CSINV/CSNEG + B.cond
+        std::vector<uint32_t> sub_code = {
+            EncAddSubShiftedReg(is_64, true, true, 0, 1, 0, 0, 4),   // subs x4/w4, x0, x1
+            EncAddSubImm(true, false, false, 7, 2, 5),               // add x5, x2, #7 (preserves lazy flags)
+            EncCondSelect(is_64, false, 3, cond, 0, 2, 6),           // csel x6, x2, x3, cond
+            EncCondSelect(is_64, false, 3, cond, 1, 2, 7),           // csinc x7, x2, x3, cond
+            EncCondSelect(is_64, true, 3, cond, 0, 2, 8),            // csinv x8, x2, x3, cond
+            EncCondSelect(is_64, true, 3, cond, 1, 2, 9),            // csneg x9, x2, x3, cond
+            EncBranchCond(cond, 2),                                  // b.cond +8 (skip next insn)
+            EncAddSubImm(true, false, false, 1, 5, 5),               // fallthrough: add x5, x5, #1
+            kArm64Ret,
+        };
+        RunLockstepBlock(sub_code, init);
+
+        // 2) ADDS + intervening ADD + CSEL + B.cond
+        std::vector<uint32_t> add_code = {
+            EncAddSubShiftedReg(is_64, false, true, 0, 1, 0, 0, 4),  // adds x4/w4, x0, x1
+            EncAddSubImm(true, false, false, 3, 2, 5),               // add x5, x2, #3
+            EncCondSelect(is_64, false, 3, cond, 0, 2, 6),           // csel
+            EncBranchCond(cond, 2),                                  // b.cond +8
+            EncAddSubImm(true, false, false, 9, 5, 5),
+            kArm64Ret,
+        };
+        RunLockstepBlock(add_code, init);
+
+        // 3) ANDS (TST) + intervening ADD + CSEL + B.cond
+        std::vector<uint32_t> logic_code = {
+            EncLogicalShiftedReg(is_64, 3, 0, false, 1, 0, 0, 31),   // tst x0/w0, x1/w1
+            EncAddSubImm(true, false, false, 5, 2, 5),               // add x5, x2, #5
+            EncCondSelect(is_64, false, 3, cond, 1, 2, 6),           // csinc
+            EncBranchCond(cond, 2),                                  // b.cond +8
+            EncAddSubImm(true, false, false, 11, 5, 5),
+            kArm64Ret,
+        };
+        RunLockstepBlock(logic_code, init);
+      }
+    }
+  }
+}
+
+TEST(LiteTranslatorRv64LockstepTest, LazyNzcvInvertedSubCarrySbcAndAdc) {
+  const uint64_t kCases[][4] = {
+      // {a_lo, b_lo, a_hi, b_hi}
+      {0ULL, 1ULL, 5ULL, 2ULL},                             // borrow (C=0) -> a_hi - b_hi - 1 = 2
+      {5ULL, 5ULL, 10ULL, 3ULL},                            // no borrow (C=1) -> a_hi - b_hi = 7
+      {10ULL, 3ULL, 0ULL, 1ULL},                            // no borrow on lo, borrow on hi
+      {0xffff'ffff'ffff'ffffULL, 1ULL, 0x8000'0000'0000'0000ULL, 1ULL},
+      {0x8000'0000'0000'0000ULL, 0x8000'0000'0000'0001ULL, 0ULL, 0ULL},
+  };
+
+  for (bool is_64 : {true, false}) {
+    for (const auto& c : kCases) {
+      ThreadState init{};
+      PopulateInitialState(&init, c[0] ^ c[1] ^ c[2] ^ (is_64 ? 0x10ULL : 0x20ULL));
+      init.cpu.x[0] = c[0];
+      init.cpu.x[1] = c[1];
+      init.cpu.x[2] = c[2];
+      init.cpu.x[3] = c[3];
+
+      // Multi-word SUBS -> intervening ALU -> SBCS -> MRS NZCV
+      std::vector<uint32_t> sub_chain = {
+          EncAddSubShiftedReg(is_64, true, true, 0, 1, 0, 0, 4),   // subs x4, x0, x1 (lazy)
+          EncAddSubImm(true, false, false, 13, 4, 10),             // add x10, x4, #13
+          EncAddSubWithCarry(is_64, true, true, 3, 2, 5),          // sbcs x5, x2, x3 (materializes C!)
+          EncMrsNzcv(6),                                           // mrs x6, nzcv
+          kArm64Ret,
+      };
+      RunLockstepBlock(sub_chain, init);
+
+      // Multi-word ADDS -> intervening ALU -> ADCS -> MRS NZCV
+      std::vector<uint32_t> add_chain = {
+          EncAddSubShiftedReg(is_64, false, true, 0, 1, 0, 0, 4),  // adds x4, x0, x1 (lazy)
+          EncAddSubImm(true, false, false, 17, 4, 10),             // add x10, x4, #17
+          EncAddSubWithCarry(is_64, false, true, 3, 2, 5),         // adcs x5, x2, x3
+          EncMrsNzcv(6),                                           // mrs x6, nzcv
+          kArm64Ret,
+      };
+      RunLockstepBlock(add_chain, init);
+    }
+  }
+}
+
+TEST(LiteTranslatorRv64LockstepTest, LazyNzcvCcmpAndMrsNzcv) {
+  ThreadState init{};
+  PopulateInitialState(&init, 0xfeedfaceULL);
+  init.cpu.x[0] = 0x8000'0000'0000'0000ULL;
+  init.cpu.x[1] = 1ULL;
+  init.cpu.x[2] = 42ULL;
+  init.cpu.x[3] = 42ULL;
+  init.cpu.x[4] = 0x7fff'ffffULL;
+  init.cpu.x[5] = 1ULL;
+
+  // 1) Lazy SUBS -> MRS NZCV -> CCMP (cond true) -> MRS NZCV -> CCMP (cond false, imm nzcv=0b1010) -> MRS NZCV
+  std::vector<uint32_t> code = {
+      EncAddSubShiftedReg(true, true, true, 0, 1, 0, 0, 10),  // subs x10, x0, x1 (V=1, C=1)
+      EncMrsNzcv(11),                                         // mrs x11, nzcv (materializes lazy!)
+      EncCondCmpReg(true, false, 3, 6 /*VS*/, 2, 0b0101),     // ccmp x2, x3, #5, vs (true -> cmp 42,42 -> Z=1,C=1)
+      EncMrsNzcv(12),                                         // mrs x12, nzcv
+      EncCondCmpImm(true, true, 5, 1 /*NE*/, 2, 0b1010),      // ccmn x2, #5, #10, ne (false -> nzcv=0b1010)
+      EncMrsNzcv(13),                                         // mrs x13, nzcv
+      EncMsrNzcv(11),                                         // msr nzcv, x11
+      EncMrsNzcv(14),                                         // mrs x14, nzcv
+      kArm64Ret,
+  };
+  RunLockstepBlock(code, init);
+
+  // 2) Lazy ADDS (32-bit overflow) -> CCMP directly without intermediate MRS!
+  std::vector<uint32_t> code2 = {
+      EncAddSubShiftedReg(false, false, true, 0, 5, 0, 4, 10),  // adds w10, w4, w5 (32-bit V=1, N=1)
+      EncCondCmpReg(true, false, 3, 11 /*LT*/, 2, 0b0011),      // ccmp x2, x3, #3, lt (N==V -> false -> #3!)
+      EncMrsNzcv(11),
+      EncAddSubShiftedReg(false, false, true, 0, 5, 0, 4, 12),  // adds w12, w4, w5 (32-bit V=1, N=1)
+      EncCondCmpReg(true, false, 3, 10 /*GE*/, 2, 0b0011),      // ccmp x2, x3, #3, ge (N==V -> true -> Z=1,C=1)
+      EncMrsNzcv(13),
+      kArm64Ret,
+  };
+  RunLockstepBlock(code2, init);
+}
+
+TEST(LiteTranslatorRv64LockstepTest, DirectSelectFusionZicondAndFallback) {
+  InitBerberis();
+
+  // CMP + CSEL/CSINC/CSINV/CSNEG followed by SUBS that kills earlier CMP flags!
+  // Neither path should pack cpu.flags for the first CMP.
+  std::vector<uint32_t> code = {
+      EncAddSubShiftedReg(true, true, true, 0, 1, 0, 0, 31),  // cmp x0, x1 (lazy; killed by subs below)
+      EncCondSelect(true, false, 3, 11 /*LT*/, 0, 2, 6),      // csel x6, x2, x3, lt
+      EncCondSelect(true, false, 3, 11 /*LT*/, 1, 2, 7),      // csinc x7, x2, x3, lt
+      EncCondSelect(true, true, 3, 11 /*LT*/, 0, 2, 8),       // csinv x8, x2, x3, lt
+      EncCondSelect(true, true, 3, 11 /*LT*/, 1, 2, 9),       // csneg x9, x2, x3, lt
+      EncAddSubImm(true, true, true, 1, 0, 10),               // subs x10, x0, #1 (kills earlier cmp)
+      kArm64Ret,
+  };
+
+  ThreadState init{};
+  PopulateInitialState(&init, 0x12345678ULL);
+  init.cpu.x[0] = 10;
+  init.cpu.x[1] = 20;
+
+  // 1) Zicond disabled (baseline RV64GC fallback): no czero instructions emitted, lockstep passes.
+  {
+    auto caps = device_arch_info::GetRiscv64Capabilities();
+    caps.has_zicond = false;
+    device_arch_info::ScopedRiscv64CapabilitiesOverride guard(caps);
+
+    MachineCode mc;
+    LiteTranslateParams params;
+    params.allow_dispatch = false;
+    auto [ok, stop_pc] = TryLiteTranslateRegion(ToGuestAddr(code.data()), &mc, params);
+    ASSERT_TRUE(ok);
+    EXPECT_FALSE(MachineCodeContainsZicond(mc));
+
+    RunLockstepBlock(code, init);
+    init.cpu.x[0] = 30;
+    RunLockstepBlock(code, init);
+  }
+
+  // 2) Zicond enabled: verify czero.{eqz,nez} codegen; execute lockstep if host CPU supports Zicond.
+  {
+    const bool host_has_zicond = device_arch_info::ProbeRiscv64HardwareCapabilities().has_zicond;
+    auto caps = device_arch_info::GetRiscv64Capabilities();
+    caps.has_zicond = true;
+    device_arch_info::ScopedRiscv64CapabilitiesOverride guard(caps);
+
+    MachineCode mc;
+    LiteTranslateParams params;
+    params.allow_dispatch = false;
+    auto [ok, stop_pc] = TryLiteTranslateRegion(ToGuestAddr(code.data()), &mc, params);
+    ASSERT_TRUE(ok);
+    EXPECT_TRUE(MachineCodeContainsZicond(mc));
+
+    if (host_has_zicond) {
+      RunLockstepBlock(code, init);
+      init.cpu.x[0] = 5;
+      RunLockstepBlock(code, init);
+    }
+  }
+}
+
+TEST(LiteTranslatorRv64LockstepTest, StrictVsAggressiveCrossExitFlagElision) {
+  InitBerberis();
+
+  // Case A: CMP x0, x1; RET
+  // Strict mode preserves cpu.flags at RET; Aggressive mode elides cpu.flags store completely!
+  std::vector<uint32_t> ret_code = {
+      EncAddSubShiftedReg(true, true, true, 0, 1, 0, 0, 31),  // cmp x0, x1
+      kArm64Ret,
+  };
+  {
+    MachineCode mc_strict;
+    LiteTranslateParams p_strict;
+    p_strict.allow_dispatch = false;
+    p_strict.flag_liveness_mode = FlagLivenessMode::kStrict;
+    auto [ok_s, stop_s] = TryLiteTranslateRegion(ToGuestAddr(ret_code.data()), &mc_strict, p_strict);
+    ASSERT_TRUE(ok_s);
+    EXPECT_TRUE(MachineCodeStoresCpuFlags(mc_strict));
+
+    MachineCode mc_aggr;
+    LiteTranslateParams p_aggr;
+    p_aggr.allow_dispatch = false;
+    p_aggr.flag_liveness_mode = FlagLivenessMode::kAggressive;
+    auto [ok_a, stop_a] = TryLiteTranslateRegion(ToGuestAddr(ret_code.data()), &mc_aggr, p_aggr);
+    ASSERT_TRUE(ok_a);
+    EXPECT_FALSE(MachineCodeStoresCpuFlags(mc_aggr));
+    EXPECT_LT(mc_aggr.install_size(), mc_strict.install_size());
+  }
+
+  // Case B: CMP x0, x1; B.lt +8; SUBS x2, x2, #1; RET; SUBS x3, x3, #1; RET
+  // Both fallthrough and taken paths overwrite all 4 NZCV bits before any read!
+  std::vector<uint32_t> bcond_code = {
+      EncAddSubShiftedReg(true, true, true, 0, 1, 0, 0, 31),  // cmp x0, x1
+      EncBranchCond(11 /*LT*/, 3),                            // b.lt -> index 4
+      EncAddSubImm(true, true, true, 1, 2, 2),                // fallthrough: subs x2, x2, #1
+      kArm64Ret,
+      EncAddSubImm(true, true, true, 1, 3, 3),                // taken: subs x3, x3, #1
+      kArm64Ret,
+  };
+  {
+    MachineCode mc_strict;
+    LiteTranslateParams p_strict;
+    p_strict.allow_dispatch = false;
+    p_strict.flag_liveness_mode = FlagLivenessMode::kStrict;
+    auto [ok_s, stop_s] =
+        TryLiteTranslateRegion(ToGuestAddr(bcond_code.data()), &mc_strict, p_strict);
+    ASSERT_TRUE(ok_s);
+    EXPECT_TRUE(MachineCodeStoresCpuFlags(mc_strict));
+
+    MachineCode mc_aggr;
+    LiteTranslateParams p_aggr;
+    p_aggr.allow_dispatch = false;
+    p_aggr.flag_liveness_mode = FlagLivenessMode::kAggressive;
+    auto [ok_a, stop_a] =
+        TryLiteTranslateRegion(ToGuestAddr(bcond_code.data()), &mc_aggr, p_aggr);
+    ASSERT_TRUE(ok_a);
+    EXPECT_FALSE(MachineCodeStoresCpuFlags(mc_aggr));
+
+    // Execute both strict and aggressive translated first blocks and verify branch target matches!
+    for (int64_t x0 : {-5, 5}) {
+      ThreadState st_s{};
+      st_s.cpu.x[0] = static_cast<uint64_t>(x0);
+      st_s.cpu.x[1] = 0;
+      st_s.cpu.insn_addr = ToGuestAddr(bcond_code.data());
+      berberis_RunGeneratedCode(&st_s, AsHostCode(GetDefaultCodePoolInstance()->Add(&mc_strict)));
+
+      ThreadState st_a{};
+      st_a.cpu.x[0] = static_cast<uint64_t>(x0);
+      st_a.cpu.x[1] = 0;
+      st_a.cpu.insn_addr = ToGuestAddr(bcond_code.data());
+      berberis_RunGeneratedCode(&st_a, AsHostCode(GetDefaultCodePoolInstance()->Add(&mc_aggr)));
+
+      EXPECT_EQ(st_a.cpu.insn_addr, st_s.cpu.insn_addr);
+    }
+  }
+}
+
+TEST(LiteTranslatorRv64LockstepTest, LazyNzcvTrapReconstructionMatchesInterpreter) {
+  InitBerberis();
+
+  // 1) Verify ReconstructFlagsFromRv64LazyState matches Tier-0 interpreter for all 6 ops.
+  const uint64_t kVals[] = {
+      0ULL, 1ULL, 0x7fff'ffffULL, 0x8000'0000ULL, 0xffff'ffffULL,
+      0x7fff'ffff'ffff'ffffULL, 0x8000'0000'0000'0000ULL, 0xffff'ffff'ffff'ffffULL,
+  };
+  for (uint64_t a : kVals) {
+    for (uint64_t b : kVals) {
+      for (bool is_64 : {true, false}) {
+        // SUBS
+        {
+          uint32_t insn = EncAddSubShiftedReg(is_64, true, true, 0, 1, 0, 0, 2);
+          ThreadState st{};
+          st.cpu.x[0] = a;
+          st.cpu.x[1] = b;
+          st.cpu.insn_addr = ToGuestAddr(&insn);
+          InterpretInsn(&st);
+          uint16_t reconstructed = ReconstructFlagsFromRv64LazyState(
+              is_64 ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32, a, b);
+          EXPECT_EQ(reconstructed, st.cpu.flags);
+        }
+        // ADDS
+        {
+          uint32_t insn = EncAddSubShiftedReg(is_64, false, true, 0, 1, 0, 0, 2);
+          ThreadState st{};
+          st.cpu.x[0] = a;
+          st.cpu.x[1] = b;
+          st.cpu.insn_addr = ToGuestAddr(&insn);
+          InterpretInsn(&st);
+          uint16_t reconstructed = ReconstructFlagsFromRv64LazyState(
+              is_64 ? Rv64LazyFlagOp::kAdd64 : Rv64LazyFlagOp::kAdd32, a, b);
+          EXPECT_EQ(reconstructed, st.cpu.flags);
+        }
+        // ANDS
+        {
+          uint32_t insn = EncLogicalShiftedReg(is_64, 3, 0, false, 1, 0, 0, 2);
+          ThreadState st{};
+          st.cpu.x[0] = a;
+          st.cpu.x[1] = b;
+          st.cpu.insn_addr = ToGuestAddr(&insn);
+          InterpretInsn(&st);
+          uint64_t res = is_64 ? (a & b) : ((a & b) & 0xffff'ffffULL);
+          uint16_t reconstructed = ReconstructFlagsFromRv64LazyState(
+              is_64 ? Rv64LazyFlagOp::kLogic64 : Rv64LazyFlagOp::kLogic32, res, 0);
+          EXPECT_EQ(reconstructed, st.cpu.flags);
+        }
+      }
+    }
+  }
+
+  // 2) Verify that a recovery stub after a live lazy SUBS has a recovery map entry
+  // and stores reconstructed cpu.flags in its recovery code path.
+  std::vector<uint32_t> trap_code = {
+      EncAddSubShiftedReg(true, true, true, 0, 1, 0, 0, 2),  // subs x2, x0, x1 (lazy)
+      EncLdrStrUoff(3, 1, 0, 3, 4),                          // ldr x4, [x3] (can fault!)
+      EncCondSelect(true, false, 1, 11 /*LT*/, 0, 0, 5),     // csel x5, x0, x1, lt
+      kArm64Ret,
+  };
+  MachineCode mc;
+  LiteTranslateParams params;
+  params.allow_dispatch = false;
+  auto [ok, stop_pc] = TryLiteTranslateRegion(ToGuestAddr(trap_code.data()), &mc, params);
+  ASSERT_TRUE(ok);
+  EXPECT_TRUE(MachineCodeStoresCpuFlags(mc));
+  RecoveryMap recovery_map;
+  std::vector<uint8_t> installed(mc.install_size());
+  mc.InstallUnsafe(installed.data(), &recovery_map);
+  EXPECT_FALSE(recovery_map.empty());
+}
+
+// ============================================================================
+// PR 2/4 Tests: BigBlock Trace Merging, Shadow BL/RET, Zicfilp lpad, 2-Entry PIC
+// ============================================================================
+
+constexpr uint32_t EncBranch(bool link, int32_t insn_offset) {
+  return (link ? 0x9400'0000u : 0x1400'0000u) | (static_cast<uint32_t>(insn_offset) & 0x03ff'ffffu);
+}
+
+constexpr uint32_t EncBr(uint8_t rn) {
+  return 0xd61f'0000u | (static_cast<uint32_t>(rn) << 5);
+}
+
+constexpr uint32_t EncBlr(uint8_t rn) {
+  return 0xd63f'0000u | (static_cast<uint32_t>(rn) << 5);
+}
+
+constexpr uint32_t EncStpPre64(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t imm7_scaled8) {
+  uint32_t imm7 = static_cast<uint32_t>(imm7_scaled8 / 8) & 0x7fu;
+  return 0xa980'0000u | (imm7 << 15) | (static_cast<uint32_t>(rt2) << 10) |
+         (static_cast<uint32_t>(rn) << 5) | rt1;
+}
+
+constexpr uint32_t EncLdpPost64(uint8_t rt1, uint8_t rt2, uint8_t rn, int32_t imm7_scaled8) {
+  uint32_t imm7 = static_cast<uint32_t>(imm7_scaled8 / 8) & 0x7fu;
+  return 0xa8c0'0000u | (imm7 << 15) | (static_cast<uint32_t>(rt2) << 10) |
+         (static_cast<uint32_t>(rn) << 5) | rt1;
+}
+
+constexpr uint32_t EncLdrRegLsl3(uint8_t rt, uint8_t rn, uint8_t rm) {
+  // LDR Xt, [Xn, Xm, LSL #3]
+  return 0xf860'7800u | (static_cast<uint32_t>(rm) << 16) | (static_cast<uint32_t>(rn) << 5) | rt;
+}
+
+TEST(LiteTranslatorRv64LockstepTest, BigBlockTraceMergingPreservesRegsAndLazyFlags) {
+  InitBerberis();
+
+  // Multi-block trace:
+  //   0: CMP X0, X1                (sets lazy NZCV)
+  //   1: B.EQ +4 (idx 5)           (conditional branch; fallthrough merged!)
+  //   2: ADD X2, X0, #10           (uses cached X0)
+  //   3: B +2 (idx 5 -> skip idx 4)(forward unconditional B; merged inline!)
+  //   4: ADD X2, X2, #999          (skipped by B)
+  //   5: CSEL X3, X2, X1, GT       (consumes lazy NZCV from idx 0 across BOTH merges!)
+  //   6: RET
+  std::vector<uint32_t> code = {
+      EncAddSubShiftedReg(true, true, true, 0, 1, 0, 0, 31),   // 0: cmp x0, x1
+      EncBranchCond(0 /*EQ*/, 4),                               // 1: b.eq -> idx 5
+      EncAddSubImm(true, false, false, 10, 0, 2),               // 2: add x2, x0, #10
+      EncBranch(/*link=*/false, 2),                             // 3: b -> idx 5
+      EncAddSubImm(true, false, false, 999, 2, 2),              // 4: add x2, x2, #999 (dead)
+      EncCondSelect(true, false, 1, 12 /*GT*/, 0, 2, 3),        // 5: csel x3, x2, x1, gt
+      kArm64Ret,                                                // 6: ret
+  };
+
+  // Verify BigBlock merges across both B.EQ fallthrough and forward B into a single region.
+  {
+    MachineCode mc_merged;
+    LiteTranslateParams p_merged;
+    p_merged.allow_dispatch = false;
+    p_merged.enable_trace_merging = true;
+    auto [ok_m, stop_m] = TryLiteTranslateRegion(ToGuestAddr(code.data()), &mc_merged, p_merged);
+    ASSERT_TRUE(ok_m);
+    EXPECT_EQ(stop_m, ToGuestAddr(code.data() + code.size()));
+
+    // With configurable cap max_trace_insns = 2, stops after idx 1 (B.EQ).
+    MachineCode mc_capped;
+    LiteTranslateParams p_capped;
+    p_capped.allow_dispatch = false;
+    p_capped.enable_trace_merging = true;
+    p_capped.max_trace_insns = 2;
+    auto [ok_c, stop_c] = TryLiteTranslateRegion(ToGuestAddr(code.data()), &mc_capped, p_capped);
+    ASSERT_TRUE(ok_c);
+    EXPECT_EQ(stop_c, ToGuestAddr(code.data() + 2));
+  }
+
+  // Execute lockstep against Tier-0 interpreter for GT (fallthrough), LT (fallthrough), EQ (taken).
+  for (auto [x0, x1] : std::array<std::pair<int64_t, int64_t>, 3>{{{15, 5}, {3, 9}, {7, 7}}}) {
+    ThreadState init{};
+    PopulateInitialState(&init, 0x2468ULL ^ static_cast<uint64_t>(x0));
+    init.cpu.x[0] = static_cast<uint64_t>(x0);
+    init.cpu.x[1] = static_cast<uint64_t>(x1);
+    init.cpu.x[2] = 0x55;
+    init.cpu.x[30] = 0x90000ULL;
+    RunLockstepBlock(code, init);
+  }
+}
+
+TEST(LiteTranslatorRv64LockstepTest, ZicfilpLpadGatedByCapabilities) {
+  InitBerberis();
+
+  std::vector<uint32_t> code = {
+      EncAddSubImm(true, false, false, 7, 0, 0),  // add x0, x0, #7
+      kArm64Ret,
+  };
+
+  // Disabled: first instruction must NOT be lpad 0 (0x00000017).
+  {
+    auto caps = device_arch_info::GetRiscv64Capabilities();
+    caps.has_zicfilp = false;
+    device_arch_info::ScopedRiscv64CapabilitiesOverride guard(caps);
+
+    MachineCode mc;
+    LiteTranslateParams params;
+    params.allow_dispatch = false;
+    auto [ok, stop_pc] = TryLiteTranslateRegion(ToGuestAddr(code.data()), &mc, params);
+    ASSERT_TRUE(ok);
+    uint32_t first_insn = 0;
+    std::memcpy(&first_insn, mc.code_data(), sizeof(first_insn));
+    EXPECT_NE(first_insn, 0x0000'0017u);
+  }
+
+  // Enabled: first instruction MUST be lpad 0 (0x00000017) and execute cleanly.
+  {
+    auto caps = device_arch_info::GetRiscv64Capabilities();
+    caps.has_zicfilp = true;
+    device_arch_info::ScopedRiscv64CapabilitiesOverride guard(caps);
+
+    MachineCode mc;
+    LiteTranslateParams params;
+    params.allow_dispatch = false;
+    auto [ok, stop_pc] = TryLiteTranslateRegion(ToGuestAddr(code.data()), &mc, params);
+    ASSERT_TRUE(ok);
+    uint32_t first_insn = 0;
+    std::memcpy(&first_insn, mc.code_data(), sizeof(first_insn));
+    EXPECT_EQ(first_insn, 0x0000'0017u);
+
+    ThreadState init{};
+    init.cpu.x[0] = 35;
+    init.cpu.x[30] = 0x80000ULL;
+    RunLockstepBlock(code, init);
+  }
+}
+
+TEST(LiteTranslatorRv64LockstepTest, ShadowBlRetRecursiveAndLongjmpUnwind) {
+  InitBerberis();
+
+  void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(page, MAP_FAILED);
+  GuestAddr base = ToGuestAddr(page);
+  GuestMapShadow::GetInstance()->SetExecutable(base, 4096);
+
+  // Part 1: Recursive sum_rec(n) = (n == 0) ? 0 : n + sum_rec(n - 1)
+  // Part 2: longjmp-style unwind (outer -> BL mid -> BL inner -> unwinds past mid, RET to outer!)
+  const uint32_t kProg[] = {
+      // sum_rec (idx 0..7)
+      EncCbz(true, false, 7, 0),
+      EncStpPre64(19, 30, 31, -16),
+      EncAddSubImm(true, false, false, 0, 0, 19),
+      EncAddSubImm(true, true, false, 1, 0, 0),
+      EncBranch(/*link=*/true, -4),
+      EncAddSubShiftedReg(true, false, false, 0, 19, 0, 0, 0),
+      EncLdpPost64(19, 30, 31, 16),
+      kArm64Ret,
+      // outer (idx 8..11)
+      EncStpPre64(29, 30, 31, -16),
+      EncBranch(/*link=*/true, 3),
+      EncLdpPost64(29, 30, 31, 16),
+      kArm64Ret,
+      // mid (idx 12..16)
+      EncStpPre64(29, 30, 31, -16),
+      EncBranch(/*link=*/true, 4),
+      EncMoveWide(true, 2, 0, 0x0bad, 0),
+      EncLdpPost64(29, 30, 31, 16),
+      kArm64Ret,
+      // inner (idx 17..20)
+      EncAddSubImm(true, false, false, 16, 31, 31),
+      EncLdpPost64(29, 30, 31, 16),
+      EncMoveWide(true, 2, 0, 0x1337, 0),
+      kArm64Ret,
+  };
+  std::memcpy(page, kProg, sizeof(kProg));
+
+  auto sum_rec = WrapGuestFunction(GuestType<uint64_t (*)(uint64_t)>(base), "sum_rec");
+  ASSERT_NE(sum_rec, nullptr);
+  // Depth 10 (fits in 16-entry shadow return stack).
+  EXPECT_EQ(sum_rec(10), 55u);
+  // Warm run (all return sites already translated -> direct native shadow RET hits).
+  EXPECT_EQ(sum_rec(12), 78u);
+  // Depth 24 (> 16-entry shadow stack -> exercises circular wrap-around + mismatch fallback).
+  EXPECT_EQ(sum_rec(24), 300u);
+
+  // longjmp-style stack unwind: inner's RET mismatches mid's expected_guest_lr and
+  // must cleanly fall back to TranslationCache to return 0x1337 to outer's caller.
+  auto outer_longjmp =
+      WrapGuestFunction(GuestType<uint64_t (*)()>(base + 8 * 4), "outer_longjmp");
+  ASSERT_NE(outer_longjmp, nullptr);
+  EXPECT_EQ(outer_longjmp(), 0x1337u);
+  EXPECT_EQ(outer_longjmp(), 0x1337u);
+  EXPECT_EQ(sum_rec(10), 55u);
+
+  InvalidateGuestRange(base, base + 4096);
+  munmap(page, 4096);
+}
+
+TEST(LiteTranslatorRv64LockstepTest, IndirectPicMonomorphicAndBimorphicBlrLoops) {
+  InitBerberis();
+
+  void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(page, MAP_FAILED);
+  GuestAddr base = ToGuestAddr(page);
+  GuestMapShadow::GetInstance()->SetExecutable(base, 4096);
+
+  const uint32_t kProg[] = {
+      // vfunc_a (idx 0..1): ADD X0, X0, #3 ; RET
+      EncAddSubImm(true, false, false, 3, 0, 0),
+      kArm64Ret,
+      // vfunc_b (idx 2..3): ADD X0, X0, #7 ; RET
+      EncAddSubImm(true, false, false, 7, 0, 0),
+      kArm64Ret,
+      // driver(n=x0, fn0=x1, fn1=x2, mode=x3) (idx 4..23)
+      EncStpPre64(19, 30, 31, -16),
+      EncStpPre64(20, 21, 31, -16),
+      EncStpPre64(22, 23, 31, -16),
+      EncAddSubImm(true, false, false, 0, 0, 19),
+      EncAddSubImm(true, false, false, 0, 1, 20),
+      EncAddSubImm(true, false, false, 0, 2, 21),
+      EncAddSubImm(true, false, false, 0, 3, 22),
+      EncMoveWide(true, 2, 0, 0, 0),
+      EncCbz(true, false, 8, 19),
+      EncLogicalShiftedReg(true, 0, 0, false, 22, 0, 19, 23),
+      EncAddSubImm(true, true, true, 0, 23, 31),
+      EncCondSelect(true, false, 21, 0 /*EQ*/, 0, 20, 9),
+      EncBlr(9),  // idx 16
+      EncAddSubImm(true, true, false, 1, 19, 19),
+      EncBranch(/*link=*/false, -6),
+      kArm64Nop,
+      EncLdpPost64(22, 23, 31, 16),
+      EncLdpPost64(20, 21, 31, 16),
+      EncLdpPost64(19, 30, 31, 16),
+      kArm64Ret,
+  };
+  std::memcpy(page, kProg, sizeof(kProg));
+
+  const GuestAddr vfunc_a = base;
+  const GuestAddr vfunc_b = base + 2 * 4;
+  const GuestAddr driver_pc = base + 4 * 4;
+  const GuestAddr blr_site_pc = base + 16 * 4;
+  const uint32_t pic_idx = IndirectBranchPicTable::SiteIndexForGuestPc(blr_site_pc);
+
+  auto driver = WrapGuestFunction(
+      GuestType<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t)>(driver_pc), "vcall_driver");
+  ASSERT_NE(driver, nullptr);
+
+  auto* pic = IndirectBranchPicTable::GetInstance();
+
+  // 1) Monomorphic virtual call loop (BLR): must populate slot 0 and hit 100% in steady state.
+  pic->ResetForTesting();
+  EXPECT_EQ(driver(100, vfunc_a, vfunc_b, 0), 300u);
+  const auto mono_stats_before = pic->GetStats();
+  auto mono_site = pic->InspectSite(pic_idx);
+  EXPECT_GT(mono_stats_before.updates, 0u);
+  EXPECT_EQ(mono_site.guest_pc_0, static_cast<uint64_t>(vfunc_a));
+  EXPECT_NE(mono_site.host_addr_0, 0u);
+  EXPECT_EQ(driver(200, vfunc_a, vfunc_b, 0), 600u);
+  const auto mono_stats_after = pic->GetStats();
+  EXPECT_EQ(mono_stats_after.misses, mono_stats_before.misses);
+
+  // 2) Bimorphic virtual call loop (BLR): must populate BOTH slots 0 & 1 and hit 100% steady state.
+  pic->ResetForTesting();
+  EXPECT_EQ(driver(100, vfunc_a, vfunc_b, 1), 500u);  // 50*3 + 50*7 = 500
+  auto bi_site = pic->InspectSite(pic_idx);
+  bool has_a = (bi_site.guest_pc_0 == vfunc_a && bi_site.host_addr_0 != 0) ||
+               (bi_site.guest_pc_1 == vfunc_a && bi_site.host_addr_1 != 0);
+  bool has_b = (bi_site.guest_pc_0 == vfunc_b && bi_site.host_addr_0 != 0) ||
+               (bi_site.guest_pc_1 == vfunc_b && bi_site.host_addr_1 != 0);
+  EXPECT_TRUE(has_a);
+  EXPECT_TRUE(has_b);
+  const auto bi_stats_before = pic->GetStats();
+  EXPECT_EQ(driver(200, vfunc_a, vfunc_b, 1), 1000u);  // 100*3 + 100*7 = 1000
+  const auto bi_stats_after = pic->GetStats();
+  EXPECT_EQ(bi_stats_after.misses, bi_stats_before.misses);
+
+  // 3) SMC invalidation of vfunc_a must clear vfunc_a from the PIC site while preserving vfunc_b.
+  InvalidateGuestRange(vfunc_a, vfunc_a + 8);
+  auto after_inv = pic->InspectSite(pic_idx);
+  EXPECT_NE(after_inv.guest_pc_0, static_cast<uint64_t>(vfunc_a));
+  EXPECT_NE(after_inv.guest_pc_1, static_cast<uint64_t>(vfunc_a));
+  EXPECT_TRUE(after_inv.guest_pc_0 == vfunc_b || after_inv.guest_pc_1 == vfunc_b);
+
+  InvalidateGuestRange(base, base + 4096);
+  munmap(page, 4096);
+}
+
+TEST(LiteTranslatorRv64LockstepTest, IndirectPicDenseJumpTableBr) {
+  InitBerberis();
+
+  void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(page, MAP_FAILED);
+  GuestAddr base = ToGuestAddr(page);
+  GuestMapShadow::GetInstance()->SetExecutable(base, 4096);
+
+  const uint32_t kProg[] = {
+      EncMoveWide(true, 2, 0, 0, 3),               // 0: acc = 0
+      EncMoveWide(true, 2, 0, 0, 2),               // 1: case_idx = 0
+      EncCbz(true, false, 20, 0),                  // 2: loop_head
+      EncLdrRegLsl3(9, 1, 2),                      // 3: ldr x9, [x1, x2, lsl #3]
+      EncBr(9),                                    // 4: br x9 (2-entry inline PIC!)
+      EncAddSubImm(true, false, false, 10, 3, 3),  // 5: case 0
+      EncBranch(false, 11),                        // 6
+      EncAddSubImm(true, false, false, 20, 3, 3),  // 7: case 1
+      EncBranch(false, 9),                         // 8
+      EncAddSubImm(true, false, false, 30, 3, 3),  // 9: case 2
+      EncBranch(false, 7),                         // 10
+      EncAddSubImm(true, false, false, 40, 3, 3),  // 11: case 3
+      EncBranch(false, 5),                         // 12
+      EncAddSubImm(true, false, false, 50, 3, 3),  // 13: case 4
+      EncBranch(false, 3),                         // 14
+      EncAddSubImm(true, false, false, 60, 3, 3),  // 15: case 5
+      EncBranch(false, 1),                         // 16
+      EncAddSubImm(true, false, false, 1, 2, 2),   // 17: latch
+      EncAddSubImm(true, true, true, 6, 2, 31),    // 18: cmp x2, #6
+      EncCondSelect(true, false, 2, 0 /*EQ*/, 0, 31, 2),  // 19: csel x2, xzr, x2, eq
+      EncAddSubImm(true, true, false, 1, 0, 0),    // 20: sub x0, x0, #1
+      EncBranch(false, -19),                       // 21: b loop_head
+      EncAddSubImm(true, false, false, 0, 3, 0),   // 22: mov x0, x3
+      kArm64Ret,                                   // 23: ret
+  };
+  std::memcpy(page, kProg, sizeof(kProg));
+
+  uint64_t jump_table[6] = {
+      base + 5 * 4,
+      base + 7 * 4,
+      base + 9 * 4,
+      base + 11 * 4,
+      base + 13 * 4,
+      base + 15 * 4,
+  };
+
+  auto jt_driver = WrapGuestFunction(
+      GuestType<uint64_t (*)(uint64_t, uint64_t)>(base), "dense_jump_table");
+  ASSERT_NE(jt_driver, nullptr);
+
+  EXPECT_EQ(jt_driver(60, reinterpret_cast<uint64_t>(jump_table)), 2100u);
+  EXPECT_EQ(jt_driver(7, reinterpret_cast<uint64_t>(jump_table)), 220u);
+
+  InvalidateGuestRange(base, base + 4096);
+  munmap(page, 4096);
 }
 
 #endif  // defined(__riscv) && (__riscv_xlen == 64)

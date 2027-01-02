@@ -82,6 +82,10 @@ enum class DiskRelocSymbol : uint32_t {
   kCryptoSha1Su0 = 19,
   kCryptoSha1H = 20,
   kCryptoSha1Su1 = 21,
+  kIndirectPicTablePtr = 22,
+  kResolveIndirectPicMiss = 23,
+  kTier2CounterTablePtr = 24,
+  kEntryHandleLiteCounterThresholdReached = 25,
 };
 
 struct DiskRelocation {

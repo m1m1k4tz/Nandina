@@ -22,6 +22,7 @@
 #include "berberis/base/config.h"
 #include "berberis/base/macros.h"
 #include "berberis/code_gen_lib/code_gen_lib_arch.h"
+#include "berberis/device_arch_info/riscv64/capabilities.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/instrument/trampolines.h"
@@ -38,7 +39,8 @@ void EmitCheckSignalsAndMaybeReturn(rv64i::Assembler* as) {
   as->Lbu(as->t1,
           {.base = rv64i::Assembler::fp,
            .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))});
-  as->Beqz(as->t1, *skip);
+  as->Addi(as->t1, as->t1, -static_cast<int32_t>(kPendingSignalsPresent));
+  as->Bnez(as->t1, *skip);
   as->Li(as->t1, reinterpret_cast<uint64_t>(kEntryExitGeneratedCode));
   as->Jr(as->t1);
   as->Bind(skip);
@@ -52,6 +54,10 @@ void GenTrampolineAdaptor(MachineCode* mc,
                           const void* callee,
                           const char* name) {
   rv64i::Assembler as(mc);
+
+  if (device_arch_info::GetRiscv64Capabilities().has_zicfilp) {
+    as.Lpad(0);
+  }
 
   // Sync insn_addr and mark residence outside generated code.
   as.Li(as.t0, pc);
@@ -87,10 +93,11 @@ void GenTrampolineAdaptor(MachineCode* mc,
     }
   }
 
-  // Reload pinned guest TPIDR_EL0 (s1) in case trampoline modified TLS.
+  // Reload pinned guest TPIDR_EL0 (s1) in case trampoline modified TLS, and clear lazy-flag tag.
   as.Ld(as.s1,
         {.base = rv64i::Assembler::fp,
          .disp = static_cast<int32_t>(offsetof(ThreadState, tls))});
+  as.Mv(as.s8, as.zero);
   // Jump to guest return address (x30 for ARM64).
   as.Ld(as.t0,
         {.base = rv64i::Assembler::fp,

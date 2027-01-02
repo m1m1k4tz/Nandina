@@ -21,6 +21,9 @@
 
 namespace berberis {
 
+// Compatibility facade over berberis::device_arch_info::Riscv64Capabilities
+// (see device_arch_info/include/berberis/device_arch_info/riscv64/capabilities.h).
+// New code should gate directly on device_arch_info::GetRiscv64Capabilities().
 struct Rva23Caps {
   bool zicond = false;
   bool zfa = false;

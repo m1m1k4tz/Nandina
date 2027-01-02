@@ -16,14 +16,11 @@
 
 #include "berberis/runtime/disk_translation_cache.h"
 
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#if defined(__riscv) && defined(__linux__)
-#include <sys/auxv.h>
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -35,11 +32,13 @@
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/checks.h"
-#include "berberis/base/host_rva23_caps.h"
+#include "berberis/device_arch_info/riscv64/capabilities.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/intrinsics/crypto_intrinsics.h"
+#include "berberis/runtime/tier2_worker.h"
+#include "berberis/runtime_primitives/indirect_branch_pic.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
@@ -58,6 +57,8 @@ constexpr uint32_t kMaxCachedGuestBytes = 4096;
 constexpr uint32_t kFlagRvvEnabled = 1u << 0;
 constexpr uint32_t kFlagEnableRegMapping = 1u << 1;
 constexpr uint32_t kFlagAllowDispatch = 1u << 2;
+constexpr uint32_t kFlagTier2Optimized = 1u << 3;
+constexpr uint32_t kFlagSsdtsoActive = 1u << 4;
 
 struct DiskCacheHeader {
   uint8_t magic[4];
@@ -109,27 +110,7 @@ uint64_t Fnv1aBytes(const void* data, size_t size) {
 }
 
 bool IsHostRvv128Enabled() {
-  if (const char* rvv = std::getenv("NANDINA_RVV")) {
-    if (rvv[0] == '0' && rvv[1] == '\0') {
-      return false;
-    }
-  }
-  if (const char* disable = std::getenv("NANDINA_DISABLE_RVV")) {
-    if (disable[0] == '1') {
-      return false;
-    }
-  }
-#if defined(__riscv) && (__riscv_xlen == 64) && defined(__linux__)
-  unsigned long hwcap = getauxval(AT_HWCAP);
-  if ((hwcap & (1UL << ('V' - 'A'))) == 0) {
-    return false;
-  }
-  uint64_t vlenb = 0;
-  asm volatile("csrr %0, 0xc22" : "=r"(vlenb));
-  return vlenb >= 16;
-#else
-  return false;
-#endif
+  return device_arch_info::GetRiscv64Capabilities().SupportsRvv128();
 }
 
 bool IsA64ControlFlowTerminator(uint32_t insn) {
@@ -341,6 +322,18 @@ bool ResolveHostSymbol(DiskRelocSymbol sym, uint64_t* out_addr) {
     case DiskRelocSymbol::kCryptoSha1Su1:
       *out_addr = reinterpret_cast<uint64_t>(&intrinsics::berberis_CryptoSha1Su1);
       return true;
+    case DiskRelocSymbol::kIndirectPicTablePtr:
+      *out_addr = reinterpret_cast<uint64_t>(IndirectBranchPicTable::GetInstance()->sites_ptr());
+      return true;
+    case DiskRelocSymbol::kResolveIndirectPicMiss:
+      *out_addr = reinterpret_cast<uint64_t>(&berberis_ResolveIndirectPicMiss);
+      return true;
+    case DiskRelocSymbol::kTier2CounterTablePtr:
+      *out_addr = reinterpret_cast<uint64_t>(Tier2Worker::GetInstance()->counters_ptr());
+      return true;
+    case DiskRelocSymbol::kEntryHandleLiteCounterThresholdReached:
+      *out_addr = reinterpret_cast<uint64_t>(&berberis_entry_HandleLiteCounterThresholdReached);
+      return true;
     case DiskRelocSymbol::kNone:
       return false;
   }
@@ -426,6 +419,8 @@ DiskTranslationCache::Stats DiskTranslationCache::GetStats() const {
       .stores = stores_.load(std::memory_order_relaxed),
       .rejections = rejections_.load(std::memory_order_relaxed),
       .invalidations = invalidations_.load(std::memory_order_relaxed),
+      .tier2_hits = tier2_hits_.load(std::memory_order_relaxed),
+      .tier2_stores = tier2_stores_.load(std::memory_order_relaxed),
   };
 }
 
@@ -435,6 +430,65 @@ void DiskTranslationCache::ResetStatsForTesting() {
   stores_.store(0, std::memory_order_relaxed);
   rejections_.store(0, std::memory_order_relaxed);
   invalidations_.store(0, std::memory_order_relaxed);
+  tier2_hits_.store(0, std::memory_order_relaxed);
+  tier2_stores_.store(0, std::memory_order_relaxed);
+}
+
+bool DiskTranslationCache::TryReadElfBuildId(const std::string& path,
+                                             std::vector<uint8_t>* out_build_id) {
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  Elf64_Ehdr ehdr{};
+  if (pread(fd, &ehdr, sizeof(ehdr), 0) != static_cast<ssize_t>(sizeof(ehdr)) ||
+      std::memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
+      ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+      ehdr.e_phentsize < sizeof(Elf64_Phdr) || ehdr.e_phnum == 0 || ehdr.e_phnum > 64) {
+    close(fd);
+    return false;
+  }
+
+  for (uint16_t i = 0; i < ehdr.e_phnum; ++i) {
+    Elf64_Phdr phdr{};
+    const off_t ph_off =
+        static_cast<off_t>(ehdr.e_phoff + static_cast<uint64_t>(i) * ehdr.e_phentsize);
+    if (pread(fd, &phdr, sizeof(phdr), ph_off) != static_cast<ssize_t>(sizeof(phdr))) {
+      continue;
+    }
+    if (phdr.p_type != PT_NOTE || phdr.p_filesz < sizeof(Elf64_Nhdr) || phdr.p_filesz > 65536) {
+      continue;
+    }
+    std::vector<uint8_t> note_buf(static_cast<size_t>(phdr.p_filesz));
+    if (pread(fd, note_buf.data(), note_buf.size(), static_cast<off_t>(phdr.p_offset)) !=
+        static_cast<ssize_t>(note_buf.size())) {
+      continue;
+    }
+    size_t pos = 0;
+    while (pos + sizeof(Elf64_Nhdr) <= note_buf.size()) {
+      Elf64_Nhdr nhdr{};
+      std::memcpy(&nhdr, note_buf.data() + pos, sizeof(nhdr));
+      pos += sizeof(nhdr);
+      const size_t name_aligned = (static_cast<size_t>(nhdr.n_namesz) + 3u) & ~size_t{3u};
+      const size_t desc_aligned = (static_cast<size_t>(nhdr.n_descsz) + 3u) & ~size_t{3u};
+      if (pos + name_aligned + desc_aligned > note_buf.size()) {
+        break;
+      }
+      if (nhdr.n_type == NT_GNU_BUILD_ID && nhdr.n_namesz == 4 && nhdr.n_descsz > 0 &&
+          std::memcmp(note_buf.data() + pos, "GNU\0", 4) == 0) {
+        if (out_build_id != nullptr) {
+          const uint8_t* desc = note_buf.data() + pos + name_aligned;
+          out_build_id->assign(desc, desc + nhdr.n_descsz);
+        }
+        close(fd);
+        return true;
+      }
+      pos += name_aligned + desc_aligned;
+    }
+  }
+
+  close(fd);
+  return false;
 }
 
 uint64_t DiskTranslationCache::ComputeFileModuleHashLocked(const std::string& path) {
@@ -442,6 +496,16 @@ uint64_t DiskTranslationCache::ComputeFileModuleHashLocked(const std::string& pa
   if (it != file_hash_cache_.end()) {
     return it->second;
   }
+  // Prefer guest ELF NT_GNU_BUILD_ID as the canonical module key so identical
+  // builds share PGO caches regardless of installation path or mtime.
+  std::vector<uint8_t> build_id;
+  if (TryReadElfBuildId(path, &build_id) && !build_id.empty()) {
+    uint64_t h = Fnv1aUpdate(kFnv1aOffsetBasis, "elf-build-id", 12);
+    h = Fnv1aUpdate(h, build_id.data(), build_id.size());
+    file_hash_cache_[path] = h;
+    return h;
+  }
+
   uint64_t h = Fnv1aUpdate(kFnv1aOffsetBasis, path.data(), path.size());
   struct stat st {};
   if (stat(path.c_str(), &st) == 0) {
@@ -546,10 +610,11 @@ bool DiskTranslationCache::LookupFileBackedVmaLocked(GuestAddr pc, VmaInfo* out_
 }
 
 DiskTranslationCache::CacheKey DiskTranslationCache::BuildCacheKeyLocked(
-    GuestAddr start_pc, bool enable_reg_mapping, bool allow_dispatch) {
+    GuestAddr start_pc, bool enable_reg_mapping, bool allow_dispatch, bool is_tier2) {
+  const auto& caps = device_arch_info::GetRiscv64Capabilities();
   CacheKey key;
   key.abi_version = kNandinaDiskCacheAbiVersion;
-  key.rva23_caps_mask = HostRva23Caps().ToBitmask();
+  key.rva23_caps_mask = caps.ToBitmask();
   key.flags = 0;
   if (IsHostRvv128Enabled()) {
     key.flags |= kFlagRvvEnabled;
@@ -559,6 +624,12 @@ DiskTranslationCache::CacheKey DiskTranslationCache::BuildCacheKeyLocked(
   }
   if (allow_dispatch) {
     key.flags |= kFlagAllowDispatch;
+  }
+  if (is_tier2) {
+    key.flags |= kFlagTier2Optimized;
+  }
+  if (caps.SupportsTso()) {
+    key.flags |= kFlagSsdtsoActive;
   }
 
   VmaInfo vma;
@@ -605,12 +676,13 @@ void DiskTranslationCache::TrackEntryLocked(GuestAddr start_pc,
 
 std::string DiskTranslationCache::ComputeEntryPathForTesting(GuestAddr start_pc,
                                                              bool enable_reg_mapping,
-                                                             bool allow_dispatch) {
+                                                             bool allow_dispatch,
+                                                             bool is_tier2) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!enabled_) {
     return "";
   }
-  CacheKey key = BuildCacheKeyLocked(start_pc, enable_reg_mapping, allow_dispatch);
+  CacheKey key = BuildCacheKeyLocked(start_pc, enable_reg_mapping, allow_dispatch, is_tier2);
   return BuildEntryPathLocked(key);
 }
 
@@ -618,7 +690,35 @@ bool DiskTranslationCache::TryLoad(GuestAddr start_pc,
                                    bool enable_reg_mapping,
                                    bool allow_dispatch,
                                    MachineCode* out_mc,
-                                   uint32_t* out_guest_size) {
+                                   uint32_t* out_guest_size,
+                                   bool* out_is_tier2) {
+  // Prefer pre-optimized Tier-2 PGO entry at startup when present.
+  if (TryLoadTier(start_pc, enable_reg_mapping, allow_dispatch, /*is_tier2=*/true, out_mc,
+                  out_guest_size)) {
+    if (out_is_tier2 != nullptr) {
+      *out_is_tier2 = true;
+    }
+    return true;
+  }
+  if (TryLoadTier(start_pc, enable_reg_mapping, allow_dispatch, /*is_tier2=*/false, out_mc,
+                  out_guest_size)) {
+    if (out_is_tier2 != nullptr) {
+      *out_is_tier2 = false;
+    }
+    return true;
+  }
+  if (out_is_tier2 != nullptr) {
+    *out_is_tier2 = false;
+  }
+  return false;
+}
+
+bool DiskTranslationCache::TryLoadTier(GuestAddr start_pc,
+                                       bool enable_reg_mapping,
+                                       bool allow_dispatch,
+                                       bool is_tier2,
+                                       MachineCode* out_mc,
+                                       uint32_t* out_guest_size) {
   CacheKey key;
   std::string path;
   {
@@ -626,13 +726,15 @@ bool DiskTranslationCache::TryLoad(GuestAddr start_pc,
     if (!enabled_) {
       return false;
     }
-    key = BuildCacheKeyLocked(start_pc, enable_reg_mapping, allow_dispatch);
+    key = BuildCacheKeyLocked(start_pc, enable_reg_mapping, allow_dispatch, is_tier2);
     path = BuildEntryPathLocked(key);
   }
 
   std::vector<uint8_t> raw;
   if (!ReadFileExact(path, &raw)) {
-    misses_.fetch_add(1, std::memory_order_relaxed);
+    if (!is_tier2) {
+      misses_.fetch_add(1, std::memory_order_relaxed);
+    }
     return false;
   }
 
@@ -780,6 +882,9 @@ bool DiskTranslationCache::TryLoad(GuestAddr start_pc,
     TrackEntryLocked(start_pc, hdr.guest_size, path);
   }
   hits_.fetch_add(1, std::memory_order_relaxed);
+  if (is_tier2) {
+    tier2_hits_.fetch_add(1, std::memory_order_relaxed);
+  }
   return true;
 }
 
@@ -787,7 +892,8 @@ bool DiskTranslationCache::Store(GuestAddr start_pc,
                                  uint32_t guest_size,
                                  bool enable_reg_mapping,
                                  bool allow_dispatch,
-                                 const MachineCode& mc) {
+                                 const MachineCode& mc,
+                                 bool is_tier2) {
   if (!mc.disk_cacheable() || guest_size == 0 || (guest_size % 4) != 0 ||
       guest_size > kMaxCachedGuestBytes || mc.install_size() == 0 ||
       (mc.install_size() % 4) != 0) {
@@ -802,7 +908,7 @@ bool DiskTranslationCache::Store(GuestAddr start_pc,
     if (!enabled_) {
       return false;
     }
-    key = BuildCacheKeyLocked(start_pc, enable_reg_mapping, allow_dispatch);
+    key = BuildCacheKeyLocked(start_pc, enable_reg_mapping, allow_dispatch, is_tier2);
     final_path = BuildEntryPathLocked(key);
     dir = cache_dir_;
   }
@@ -902,6 +1008,9 @@ bool DiskTranslationCache::Store(GuestAddr start_pc,
     TrackEntryLocked(start_pc, guest_size, final_path);
   }
   stores_.fetch_add(1, std::memory_order_relaxed);
+  if (is_tier2) {
+    tier2_stores_.fetch_add(1, std::memory_order_relaxed);
+  }
   return true;
 }
 

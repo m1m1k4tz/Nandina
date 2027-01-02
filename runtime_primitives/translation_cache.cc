@@ -135,6 +135,29 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
   }
 }
 
+bool TranslationCache::PublishGearUpTranslation(GuestAddr pc,
+                                                uint32_t guest_size,
+                                                HostCodePiece code,
+                                                uint64_t expected_invalidation_epoch) {
+  CHECK_GT(guest_size, 0);
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (invalidation_epoch_.load(std::memory_order_acquire) != expected_invalidation_epoch) {
+    return false;
+  }
+  auto* entry = LookupGuestCodeEntryUnsafe(pc);
+  if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) {
+    return false;
+  }
+  entry->host_size = code.size;
+  entry->guest_size = guest_size;
+  entry->kind = GuestCodeEntry::Kind::kHeavyOptimized;
+  if (max_guest_size_ < guest_size) {
+    max_guest_size_ = guest_size;
+  }
+  entry->host_code->store(code.code, std::memory_order_release);
+  return true;
+}
+
 GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
   // This should be relatively rare, don't need a fast pass.
   std::lock_guard<std::mutex> lock(mutex_);
@@ -264,6 +287,7 @@ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
 
 bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
   std::lock_guard<std::mutex> lock(mutex_);
+  invalidation_epoch_.fetch_add(1, std::memory_order_acq_rel);
 
   // Also invalidate all entries being translated, since they may possibly overlap with the
   // start/end invalidation range. Technically, in the current implementation where we only

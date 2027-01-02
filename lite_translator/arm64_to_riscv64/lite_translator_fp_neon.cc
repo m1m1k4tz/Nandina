@@ -20,7 +20,7 @@
 #include <cstring>
 
 #include "berberis/base/checks.h"
-#include "berberis/base/host_rva23_caps.h"
+#include "berberis/device_arch_info/riscv64/capabilities.h"
 #include "berberis/guest_state/guest_state_arch.h"
 
 namespace berberis {
@@ -335,7 +335,7 @@ void LiteTranslator::FpMovImmediate(uint8_t rd, uint8_t imm8, uint8_t ftype) {
   }
   bool is_double = (ftype == 0b01);
   uint64_t bits = ExpandArmFpImm(imm8, is_double);
-  if (HostRva23Caps().zfa) {
+  if (device_arch_info::GetRiscv64Capabilities().has_zfa) {
     int fli_idx = FindZfaFliIndex(bits, is_double);
     if (fli_idx >= 0) {
       if (is_double) {
@@ -495,7 +495,7 @@ void LiteTranslator::FpIntConversion(const Decoder::FpIntConvArgs& args) {
   }
 
   // FJCVTZS Wd, Dn (rmode=11, op=110, ftype=01, sf=0) via Zfa fcvtmod.w.d.
-  if (HostRva23Caps().zfa && args.rmode == 0b11 && args.op == 0b110 && args.ftype == 0b01 &&
+  if (device_arch_info::GetRiscv64Capabilities().has_zfa && args.rmode == 0b11 && args.op == 0b110 && args.ftype == 0b01 &&
       !args.sf) {
     ScopedTemp res(&reg_cache_);
     ScopedTemp eq(&reg_cache_);
@@ -505,6 +505,7 @@ void LiteTranslator::FpIntConversion(const Decoder::FpIntConvArgs& args) {
     as_.FcvtDW(kFpTmp1, res, Asm::Rounding::kRne);
     as_.FeqD(eq, kFpTmp0, kFpTmp1);
     as_.Slli(eq, eq, kFlagZBit);
+    DiscardLazyFlags();
     as_.Sh(eq,
            {.base = Rv64RegisterCache::kStateReg,
             .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
@@ -747,6 +748,7 @@ void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
     EmitInterpreterFallback(/*ends_region=*/false);
     return;
   }
+  DiscardLazyFlags();
   bool is_double = (args.ftype == 0b01);
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume);
@@ -876,7 +878,7 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         as_.VxorVV(as_.v3, as_.v1, as_.v2);
         break;
       case Op::kBic:
-        if (HostRva23Caps().zvbb) {
+        if (device_arch_info::GetRiscv64Capabilities().has_zvbb) {
           as_.VandnVV(as_.v3, as_.v1, as_.v2);
         } else {
           as_.VxorVI(as_.v4, as_.v2, -1);
@@ -1165,6 +1167,12 @@ void LiteTranslator::AdvSimdTableLookup(uint8_t rd,
   EmitLoadVReg(&as_, as_.v1, rn, 0);
   EmitLoadVReg(&as_, as_.v2, rm, 0);
   as_.VrgatherVV(as_.v3, as_.v1, as_.v2);
+  // Preserve 128-bit ASIMD upper-vector-register invariant on VLEN >= 256:
+  // when VLMAX > 16, vrgather.vv with index in [16..VLMAX-1] would read stale
+  // upper lanes [VLEN-1:128] of v1 instead of returning 0. Force any lane with
+  // unsigned index > 15 to 0 so TBL is bit-exact across VLEN=128/256/512.
+  as_.VmsgtuVI(as_.v0, as_.v2, 15);
+  as_.VmergeVIM(as_.v3, as_.v3, 0);
   if (!q) {
     as_.Vsetivli(as_.zero, 8, Asm::Vsew::kE8);
   }
@@ -1178,7 +1186,7 @@ void LiteTranslator::SimdModifiedImm(const Decoder::SimdModifiedImmArgs&) {
 void LiteTranslator::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs& args) {
   if (args.opcode == Decoder::AdvSimdThreeDiffOpcode::kPmull) {
     if (args.size == 0b11) {
-      if (rvv128_enabled_ && HostRva23Caps().zvbc) {
+      if (rvv128_enabled_ && device_arch_info::GetRiscv64Capabilities().has_zvbc) {
         // 64x64->128-bit polynomial multiply using Zvbc vclmul.vv + vclmulh.vv.
         const int32_t lane_off = args.q ? 8 : 0;
         as_.Vsetivli(as_.zero, 1, Asm::Vsew::kE64);
@@ -1216,7 +1224,7 @@ void LiteTranslator::AdvSimdPermute(uint8_t, uint8_t, uint8_t, uint8_t, uint8_t,
   EmitInterpreterFallback(/*ends_region=*/false);
 }
 void LiteTranslator::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
-  if (!rvv128_enabled_ || !HostRva23Caps().zvbb || args.is_fp16) {
+  if (!rvv128_enabled_ || !device_arch_info::GetRiscv64Capabilities().has_zvbb || args.is_fp16) {
     EmitInterpreterFallback(/*ends_region=*/false);
     return;
   }
@@ -1344,7 +1352,7 @@ void LiteTranslator::CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
   //   AESE Vd, Vk; AESMC  Vd, Vd (Vd != Vk) -> vxor.vv + vaesem.vv vd, v_zero
   //   AESD Vd, Vk; AESIMC Vd, Vd (Vd != Vk) -> vxor.vv + vaesdm.vv vd, v_zero
   if (opcode == 0b00 || opcode == 0b01) {
-    if (rvv128_enabled_ && HostRva23Caps().zvkned) {
+    if (rvv128_enabled_ && device_arch_info::GetRiscv64Capabilities().has_zvkned) {
       bool fuse_mix = false;
       if (rd != rn && pc_ + 4 < params_.end_pc) {
         uint32_t next_insn = 0;
@@ -1400,7 +1408,7 @@ void LiteTranslator::CryptoAes(uint8_t rd, uint8_t rn, uint8_t opcode) {
 void LiteTranslator::CryptoSha3Reg(uint8_t rd, uint8_t rn, uint8_t rm, uint8_t opcode) {
   if (opcode == 0b100 || opcode == 0b101) {
     const bool is_h2 = (opcode == 0b101);
-    if (rvv128_enabled_ && HostRva23Caps().zvknhb) {
+    if (rvv128_enabled_ && device_arch_info::GetRiscv64Capabilities().has_zvknhb) {
       // Hardware Zvknhb SHA-256 4-round compression (vsha2cl.vv + vsha2ch.vv).
       // ARM64 holds X={a,b,c,d} and Y={e,f,g,h} in little-endian lane order 0..3.
       // Zvknhb expects vs2={f,e,b,a} ({a@b@e@f}) and vd={h,g,d,c} ({c@d@g@h})

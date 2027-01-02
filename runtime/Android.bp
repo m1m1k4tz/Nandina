@@ -92,11 +92,15 @@ cc_library_static {
     arch: {
         riscv64: {
             srcs: [
+                "arm64/elf_signature_scanner.cc",
+                "arm64/tier2_worker.cc",
                 "disk_translation_cache.cc",
             ],
             header_libs: [
                 "libberberis_assembler_headers",
+                "libberberis_device_arch_info_headers",
                 "libberberis_intrinsics_arm64_headers",
+                "libberberis_intrinsics_riscv64_headers",
                 "libberberis_lite_translator_headers",
             ],
         },

@@ -20,8 +20,14 @@
 #include "berberis/base/config.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include <unistd.h>
+#include "berberis/guest_os_primitives/speculative_smc.h"
+#include "berberis/interpreter/arm64/interpreter.h"
+#endif
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
+#include "berberis/runtime_primitives/indirect_branch_pic.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
@@ -36,6 +42,9 @@ void ExecuteGuest(ThreadState* state) {
   TranslationCache* cache = TranslationCache::GetInstance();
 
   for (;;) {
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    SpeculativeSmcTracker::GetInstance()->DrainGlobalPendingInvalidations();
+#endif
     auto pc = GetInsnAddr(GetCPUState(*state));
 
     if (ArePendingSignalsPresent(*state)) {
@@ -58,8 +67,24 @@ void ExecuteGuest(ThreadState* state) {
       TRACE("RunGeneratedCode @ 0x%zx", pc);
     }
 
+    SyncShadowReturnStack(state);
+
     // ATTENTION: this should be the only place to run translated code!
     berberis_RunGeneratedCode(state, AsHostCode(code));
+
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    GuestAddr smc_fault_page = 0;
+    if (SpeculativeSmcTracker::ConsumePendingThreadDeopt(state, &smc_fault_page)) {
+      // Execute the exact faulting guest store instruction once via the Tier-0
+      // interpreter (host write permission is now restored, GPRs & NZCV are exact),
+      // then invalidate all translated blocks, PIC entries, and disk cache entries
+      // covering the modified guest code page.
+      InterpretInsn(state);
+      long ps = sysconf(_SC_PAGESIZE);
+      size_t page_size = (ps > 0) ? static_cast<size_t>(ps) : config::kGuestPageSize;
+      InvalidateGuestRange(smc_fault_page, smc_fault_page + page_size);
+    }
+#endif
   }
 }
 

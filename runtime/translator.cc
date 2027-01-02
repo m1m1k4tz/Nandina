@@ -16,6 +16,7 @@
 
 #include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_state/guest_addr.h"
+#include "berberis/runtime_primitives/indirect_branch_pic.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
@@ -32,6 +33,7 @@ void InvalidateGuestRange(GuestAddr start, GuestAddr end) {
 #if defined(__riscv) && (__riscv_xlen == 64)
   DiskTranslationCache::GetInstance()->InvalidateGuestRange(start, end);
 #endif
+  IndirectBranchPicTable::GetInstance()->InvalidateGuestRange(start, end);
   TranslationCache* cache = TranslationCache::GetInstance();
   // Only flush the guest code cache if an already-translated region was
   // actually invalidated. FlushGuestCodeCache forces EVERY guest thread to the
@@ -42,6 +44,7 @@ void InvalidateGuestRange(GuestAddr start, GuestAddr end) {
   // with no executable entry cannot leave any thread running stale code, so
   // skipping the flush there is correct.
   if (cache->InvalidateGuestRange(start, end)) {
+    BumpShadowReturnEpoch();
     // TODO(b/28081995): Specify region to avoid flushing too much.
     FlushGuestCodeCache();
   }

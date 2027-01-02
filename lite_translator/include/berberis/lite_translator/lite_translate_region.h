@@ -27,11 +27,24 @@
 
 namespace berberis {
 
+enum class FlagLivenessMode : uint8_t {
+  kDefault = 0,     // Consults runtime config (strict by default).
+  kStrict = 1,      // Always preserve NZCV at region exits.
+  kAggressive = 2,  // Allow cross-exit dead-flag elision (ABI exits + bounded lookahead).
+};
+
 struct LiteTranslateParams {
   GuestAddr end_pc = GetGuestAddrRangeEnd();
   bool allow_dispatch = true;
   bool enable_reg_mapping = true;
   bool enable_self_profiling = false;
+  FlagLivenessMode flag_liveness_mode = FlagLivenessMode::kDefault;
+  // Configurable instruction cap for multi-block ("BigBlock") trace merging.
+  // 0 uses the runtime default (NANDINA_BIGBLOCK_MAX_INSNS, default 64).
+  uint32_t max_trace_insns = 0;
+  // Enable multi-block merging across conditional fallthroughs and forward
+  // unconditional direct branches (B).
+  bool enable_trace_merging = true;
   // Let a branch back to the region's start loop inside the region, with a
   // pending-signals check per iteration, instead of exiting through dispatch.
   // Translation takes extra passes, so only regions known to be hot and

@@ -931,6 +931,11 @@ class Assembler : public AssemblerBase {
   constexpr void FenceI() { Emit32(0x0000'100f); }
   constexpr void FenceTso() { Emit32(0x8330'000f); }
   constexpr void Nop() { Addi(zero, zero, 0); }
+  // Zicfilp unprivileged landing pad: encoded as AUIPC x0, label (HINT / NOP
+  // on hosts without Zicfilp). label=0 is the wildcard landing pad.
+  constexpr void Lpad(uint32_t label = 0) {
+    Emit32(((label & 0xfffffu) << 12) | 0x0000'0017u);
+  }
   constexpr void Ebreak() { Emit32(0x0010'0073); }
   constexpr void Ecall() { Emit32(0x0000'0073); }
   constexpr void Pause() { Emit32(0x0100'000f); }

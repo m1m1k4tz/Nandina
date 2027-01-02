@@ -140,3 +140,33 @@ cc_library_headers {
         "libberberis_device_arch_info_reg_class_gen_headers_x86_64",
     ],
 }
+
+// region nandina
+cc_library_static {
+    name: "libberberis_device_arch_info_riscv64",
+    defaults: ["berberis_all_hosts_defaults"],
+    host_supported: true,
+    srcs: [
+        "riscv64/capabilities.cc",
+    ],
+    export_include_dirs: ["include"],
+    header_libs: [
+        "libberberis_base_headers",
+    ],
+    export_header_lib_headers: [
+        "libberberis_base_headers",
+    ],
+}
+
+cc_test_library {
+    name: "libberberis_device_arch_info_riscv64_unit_tests",
+    defaults: ["berberis_test_library_defaults_64"],
+    srcs: [
+        "riscv64/capabilities_test.cc",
+    ],
+    header_libs: [
+        "libberberis_base_headers",
+        "libberberis_device_arch_info_headers",
+    ],
+}
+// endregion

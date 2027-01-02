@@ -33,10 +33,11 @@ namespace berberis {
 // Locked RV64 register map (see AGENTS.md):
 //   fp (s0)        : ThreadState* (pinned across regions)
 //   s1             : Cached guest TPIDR_EL0 (write-through on MSR TPIDR_EL0)
+//   s8, s9, s10    : Dedicated register-held deferred ("lazy") NZCV state (op, lhs, rhs)
 //   s11            : Guest insn_addr handoff register across regions
 //   t6             : Assembler / dispatch / recovery scratch
 //   t0..t5         : Fixed 6-register scratch pool (never evicted/allocated to cache)
-//   a0..a7, s2..s10: 17-register LRU cache for ARM64 X0..X30 and SP (guest idx 31)
+//   a0..a7, s2..s7 : 14-register LRU cache for ARM64 X0..X30 and SP (guest idx 31)
 class Rv64RegisterCache {
  public:
   using Asm = rv64::Assembler;
@@ -44,13 +45,16 @@ class Rv64RegisterCache {
 
   static constexpr HostReg kStateReg = Asm::fp;
   static constexpr HostReg kTpidrReg = Asm::s1;
+  static constexpr HostReg kLazyFlagOpReg = Asm::s8;
+  static constexpr HostReg kLazyFlagLhsReg = Asm::s9;
+  static constexpr HostReg kLazyFlagRhsReg = Asm::s10;
   static constexpr HostReg kInsnAddrReg = Asm::s11;
   static constexpr HostReg kScratchReg = Asm::t6;
 
   static constexpr uint8_t kGuestSpIndex = 31;
   static constexpr uint8_t kNumGuestSlots = 32;  // 0..30 = X0..X30, 31 = SP
   static constexpr size_t kNumTempRegs = 6;
-  static constexpr size_t kNumCacheRegs = 17;
+  static constexpr size_t kNumCacheRegs = 14;
 
   struct SavedEntry {
     uint8_t guest_idx;
@@ -243,8 +247,7 @@ class Rv64RegisterCache {
 
   static constexpr std::array<HostReg, kNumCacheRegs> kCacheRegs = {
       Asm::a0, Asm::a1, Asm::a2, Asm::a3, Asm::a4, Asm::a5, Asm::a6, Asm::a7,
-      Asm::s2, Asm::s3, Asm::s4, Asm::s5, Asm::s6, Asm::s7, Asm::s8, Asm::s9,
-      Asm::s10,
+      Asm::s2, Asm::s3, Asm::s4, Asm::s5, Asm::s6, Asm::s7,
   };
 
   void ResetState() {

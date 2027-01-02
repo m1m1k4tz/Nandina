@@ -130,7 +130,6 @@ set(NANDINA_CORE_SRCS
   base/config_globals.cc
   base/exec_region.cc
   base/format_buffer.cc
-  base/host_rva23_caps.cc
   base/large_mmap.cc
   base/mapped_file_fragment.cc
   base/maps_snapshot.cc
@@ -139,6 +138,9 @@ set(NANDINA_CORE_SRCS
   base/prctl_helpers.cc
   base/raw_syscall_riscv64.S
   base/tracing.cc
+
+  # device_arch_info
+  device_arch_info/riscv64/capabilities.cc
 
   # tiny_loader
   tiny_loader/tiny_loader.cc
@@ -174,6 +176,7 @@ set(NANDINA_CORE_SRCS
   guest_os_primitives/guest_thread_map.cc
   guest_os_primitives/guest_thread_pthread_create.cc
   guest_os_primitives/guest_thread_pthread_create_arch.cc
+  guest_os_primitives/speculative_smc.cc
   guest_os_primitives/unmap_and_exit_riscv64.cc
   guest_os_primitives/arm64/gen_syscall_numbers_riscv64.cc
   guest_os_primitives/arm64/guest_setjmp.cc
@@ -189,8 +192,9 @@ set(NANDINA_CORE_SRCS
   interpreter/arm64/faulty_memory_accesses_riscv64.cc
   interpreter/arm64/interpreter-main.cc
 
-  # intrinsics (arm64)
+  # intrinsics (arm64 + all_to_riscv64 VLA RVV/Zvkn hooks)
   intrinsics/arm64_to_all/intrinsics.cc
+  intrinsics/all_to_riscv64/vla_rvv_hooks.cc
 
   # kernel_api (arm64)
   kernel_api/exec_emulation.cc
@@ -217,6 +221,7 @@ set(NANDINA_CORE_SRCS
   lite_translator/arm64_to_riscv64/lite_translator.cc
   lite_translator/arm64_to_riscv64/lite_translator_scalar.cc
   lite_translator/arm64_to_riscv64/lite_translator_fp_neon.cc
+  lite_translator/arm64_to_riscv64/stack_frame_fsm.cc
 
   # runtime_primitives
   runtime_primitives/checks_arm64.cc
@@ -227,6 +232,7 @@ set(NANDINA_CORE_SRCS
   runtime_primitives/guest_function_wrapper_impl.cc
   runtime_primitives/host_entries.cc
   runtime_primitives/host_function_wrapper_impl.cc
+  runtime_primitives/indirect_branch_pic.cc
   runtime_primitives/interpret_helpers_arm64.cc
   runtime_primitives/known_guest_function_wrapper.cc
   runtime_primitives/memory_region_reservation.cc
@@ -246,8 +252,10 @@ set(NANDINA_CORE_SRCS
   runtime/runtime_library.cc
   runtime/runtime_library_riscv64.cc
   runtime/translator.cc
+  runtime/arm64/elf_signature_scanner.cc
   runtime/arm64/init_guest_arch.cc
   runtime/arm64/run_guest_call.cc
+  runtime/arm64/tier2_worker.cc
   runtime/arm64/translator.cc
   runtime/arm64/translator_riscv64.cc
 )
@@ -602,12 +610,15 @@ if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
   add_subdirectory("${NANDINA_GTEST_DIR}" googletest_build EXCLUDE_FROM_ALL)
 
   set(NANDINA_HOST_TEST_SRCS
+    device_arch_info/riscv64/capabilities_test.cc
     tests/nandina_phase1_host_test.cc
     tests/nandina_phase3_native_bridge_test.cc
     tests/nandina_phase5_rva23_asm_test.cc
     tests/nandina_phase5_rva23_lockstep_test.cc
     tests/nandina_phase6_crypto_test.cc
     tests/nandina_phase6_disk_cache_test.cc
+    tests/nandina_pr3_tso_tier2_pgo_test.cc
+    tests/nandina_pr4_smc_deopt_vla_hooks_test.cc
     assembler/rv64_assembler_test.cc
     lite_translator/arm64_to_riscv64/lite_translator_arm64_to_riscv64_lockstep_test.cc
     guest_state/arm64/get_cpu_state_test.cc
