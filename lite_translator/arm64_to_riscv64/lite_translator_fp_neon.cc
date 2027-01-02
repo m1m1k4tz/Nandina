@@ -1393,22 +1393,28 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
     vreg_cache_.EnsureVtype(args.q ? 16 : 8, Asm::Vsew::kE8);
     Asm::VRegister vn = as_.v1;
     Asm::VRegister vm = as_.v2;
+    const bool direct_bit = use_cache && (args.opcode == Op::kAnd || args.opcode == Op::kOrr ||
+                                          args.opcode == Op::kEor);
+    Asm::VRegister vd = as_.v3;
     if (use_cache) {
       vn = vreg_cache_.GetForRead128(args.rn, 0, args.rm, args.rd);
       vm = vreg_cache_.GetForRead128(args.rm, 0, args.rn, args.rd);
+      if (direct_bit) {
+        vd = vreg_cache_.AcquireForWrite128(args.rd, 0, args.rn, args.rm);
+      }
     } else {
       EmitLoadVReg(&as_, as_.v1, args.rn, 0);
       EmitLoadVReg(&as_, as_.v2, args.rm, 0);
     }
     switch (args.opcode) {
       case Op::kAnd:
-        as_.VandVV(as_.v3, vn, vm);
+        as_.VandVV(vd, vn, vm);
         break;
       case Op::kOrr:
-        as_.VorVV(as_.v3, vn, vm);
+        as_.VorVV(vd, vn, vm);
         break;
       case Op::kEor:
-        as_.VxorVV(as_.v3, vn, vm);
+        as_.VxorVV(vd, vn, vm);
         break;
       case Op::kBic:
         if (device_arch_info::GetRiscv64Capabilities().has_zvbb) {
@@ -1456,8 +1462,10 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         break;
     }
     if (use_cache) {
-      auto vd = vreg_cache_.AcquireForWrite128(args.rd, 0);
-      as_.VmvVV(vd, as_.v3);
+      if (!direct_bit) {
+        auto out_vd = vreg_cache_.AcquireForWrite128(args.rd, 0);
+        as_.VmvVV(out_vd, as_.v3);
+      }
     } else {
       EmitStoreVReg(&as_, as_.v3, args.rd, 0, args.q);
     }
@@ -1486,11 +1494,26 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
       EmitInterpreterFallback(/*ends_region=*/false);
       return;
     }
+    const bool direct_int =
+        use_cache && (args.opcode == Op::kAdd || args.opcode == Op::kSub ||
+                      args.opcode == Op::kMul || args.opcode == Op::kMla ||
+                      args.opcode == Op::kMls || args.opcode == Op::kSmax ||
+                      args.opcode == Op::kSmin || args.opcode == Op::kUmax ||
+                      args.opcode == Op::kUmin);
     Asm::VRegister vn = as_.v1;
     Asm::VRegister vm = as_.v2;
+    Asm::VRegister vd = as_.v3;
     if (use_cache) {
       vn = vreg_cache_.GetForRead128(args.rn, args.size, args.rm, args.rd);
       vm = vreg_cache_.GetForRead128(args.rm, args.size, args.rn, args.rd);
+      if (direct_int) {
+        if (args.opcode == Op::kMla || args.opcode == Op::kMls) {
+          vd = vreg_cache_.GetForRead128(args.rd, args.size, args.rn, args.rm);
+          vreg_cache_.MarkDirty(args.rd);
+        } else {
+          vd = vreg_cache_.AcquireForWrite128(args.rd, args.size, args.rn, args.rm);
+        }
+      }
     } else {
       EmitLoadVReg(&as_, as_.v1, args.rn, args.size);
       EmitLoadVReg(&as_, as_.v2, args.rm, args.size);
@@ -1498,41 +1521,37 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
 
     switch (args.opcode) {
       case Op::kAdd:
-        as_.VaddVV(as_.v3, vn, vm);
+        as_.VaddVV(vd, vn, vm);
         break;
       case Op::kSub:
-        as_.VsubVV(as_.v3, vn, vm);
+        as_.VsubVV(vd, vn, vm);
         break;
       case Op::kMul:
-        as_.VmulVV(as_.v3, vn, vm);
+        as_.VmulVV(vd, vn, vm);
         break;
       case Op::kMla:
-        if (use_cache) {
-          as_.VmvVV(as_.v3, vreg_cache_.GetForRead128(args.rd, args.size, args.rn, args.rm));
-        } else {
+        if (!use_cache) {
           EmitLoadVReg(&as_, as_.v3, args.rd, args.size);
         }
-        as_.VmaccVV(as_.v3, vn, vm);
+        as_.VmaccVV(vd, vn, vm);
         break;
       case Op::kMls:
-        if (use_cache) {
-          as_.VmvVV(as_.v3, vreg_cache_.GetForRead128(args.rd, args.size, args.rn, args.rm));
-        } else {
+        if (!use_cache) {
           EmitLoadVReg(&as_, as_.v3, args.rd, args.size);
         }
-        as_.VnmsacVV(as_.v3, vn, vm);
+        as_.VnmsacVV(vd, vn, vm);
         break;
       case Op::kSmax:
-        as_.VmaxVV(as_.v3, vn, vm);
+        as_.VmaxVV(vd, vn, vm);
         break;
       case Op::kSmin:
-        as_.VminVV(as_.v3, vn, vm);
+        as_.VminVV(vd, vn, vm);
         break;
       case Op::kUmax:
-        as_.VmaxuVV(as_.v3, vn, vm);
+        as_.VmaxuVV(vd, vn, vm);
         break;
       case Op::kUmin:
-        as_.VminuVV(as_.v3, vn, vm);
+        as_.VminuVV(vd, vn, vm);
         break;
       case Op::kCmeq:
         as_.VmseqVV(as_.v0, vn, vm);
@@ -1583,8 +1602,10 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         break;
     }
     if (use_cache) {
-      auto vd = vreg_cache_.AcquireForWrite128(args.rd, args.size);
-      as_.VmvVV(vd, as_.v3);
+      if (!direct_int) {
+        auto out_vd = vreg_cache_.AcquireForWrite128(args.rd, args.size);
+        as_.VmvVV(out_vd, as_.v3);
+      }
     } else {
       EmitStoreVReg(&as_, as_.v3, args.rd, args.size, args.q);
     }
