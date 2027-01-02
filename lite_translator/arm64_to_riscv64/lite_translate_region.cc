@@ -333,6 +333,7 @@ struct TraceStep {
   bool merged_uncond_branch = false;
   bool flags_live_after = true;
   bool side_exit_flags_live = true;
+  bool skip_zext32 = false;
 };
 
 // Discovers a multi-block ("BigBlock") trace starting at `start_pc`, merging
@@ -455,6 +456,47 @@ std::vector<TraceStep> DiscoverTraceAndFlagLiveness(GuestAddr start_pc,
         live = true;
         break;
     }
+  }
+
+  // Backward W32-only liveness pass: when a 32-bit ADD/SUB/ROR/AND/ORR/EOR
+  // feeds only 32-bit operations that ignore bits [63:32] (e.g. ChaCha20),
+  // skip the trailing `add.uw` zero-extension.
+  uint32_t w32_only_mask = 0;
+  for (size_t i = steps.size(); i-- > 0;) {
+    TraceStep& step = steps[i];
+    if (step.merge_fallthrough || step.merged_uncond_branch || IsTerminator(step.behavior)) {
+      w32_only_mask = 0;
+      continue;
+    }
+    uint32_t insn = step.insn;
+    uint32_t rd = insn & 31u;
+    uint32_t rn = (insn >> 5) & 31u;
+    uint32_t rm = (insn >> 16) & 31u;
+    // 32-bit ADD/SUB (shifted reg, S=0, shift=0): 0b00001011 000 rm 000000 rn rd (bit 30 = op)
+    if ((insn & 0xbf20'fc00u) == 0x0b00'0000u && rd < 31u) {
+      step.skip_zext32 = ((w32_only_mask & (1u << rd)) != 0);
+      w32_only_mask &= ~(1u << rd);
+      if (rn < 31u) w32_only_mask |= (1u << rn);
+      if (rm < 31u) w32_only_mask |= (1u << rm);
+      continue;
+    }
+    // 32-bit Logical (shifted reg, opc!=3, N=0, shift=0):
+    if ((insn & 0x9fe0'fc00u) == 0x0a00'0000u && ((insn >> 29) & 3u) != 3u && rd < 31u) {
+      step.skip_zext32 = ((w32_only_mask & (1u << rd)) != 0);
+      w32_only_mask &= ~(1u << rd);
+      if (rn < 31u) w32_only_mask |= (1u << rn);
+      if (rm < 31u) w32_only_mask |= (1u << rm);
+      continue;
+    }
+    // 32-bit ROR (EXTR sf=0, Rn == Rm, imm6 != 0):
+    if ((insn & 0xffc0'0000u) == 0x1380'0000u && rn == rm && ((insn >> 10) & 63u) != 0 &&
+        rd < 31u) {
+      step.skip_zext32 = ((w32_only_mask & (1u << rd)) != 0);
+      w32_only_mask &= ~(1u << rd);
+      if (rm < 31u) w32_only_mask |= (1u << rm);
+      continue;
+    }
+    w32_only_mask = 0;
   }
   return steps;
 }
@@ -669,8 +711,10 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
     const MemOrderingTag mem_ordering =
         idx < fsm_result.ordering_tags.size() ? fsm_result.ordering_tags[idx]
                                               : MemOrderingTag::kShared;
+    const bool allow_skip_zext =
+        step.skip_zext32 && (idx + 1 < steps.size()) && (insn_count + 1 < max_insns);
     translator.StartInstruction(step.pc, step.flags_live_after, step.merge_fallthrough,
-                                step.side_exit_flags_live, mem_ordering);
+                                step.side_exit_flags_live, mem_ordering, allow_skip_zext);
     uint8_t insn_size = decoder.Decode(ToHostAddr<const uint16_t>(step.pc));
     translator.EndInstruction();
     uint32_t extra = translator.extra_consumed_bytes();

@@ -256,9 +256,11 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
                                       bool flags_live,
                                       bool merge_fallthrough,
                                       bool side_exit_flags_live,
-                                      MemOrderingTag mem_ordering) {
+                                      MemOrderingTag mem_ordering,
+                                      bool skip_zext32) {
   pc_ = pc;
   flags_live_ = flags_live;
+  skip_zext32_ = skip_zext32;
   merge_fallthrough_ = merge_fallthrough;
   side_exit_flags_live_ = side_exit_flags_live;
   mem_ordering_ = mem_ordering;

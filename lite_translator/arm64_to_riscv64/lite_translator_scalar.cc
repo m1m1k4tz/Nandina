@@ -1478,7 +1478,10 @@ LiteTranslator::Register LiteTranslator::LogicalShiftedReg(LogicalShiftedRegOpco
   }
 
   if (!is_64bit) {
-    if (both_zext) {
+    if (skip_zext32_) {
+      // Backward W32-only liveness proves the next consumer ignores bits [63:32].
+      reg_cache_.ClearHostRegZext32(res);
+    } else if (both_zext) {
       reg_cache_.MarkHostRegZext32(res);
     } else {
       EmitZext32(res, res);
@@ -1573,14 +1576,22 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
         as_.Sub(res, src1, rhs);
       } else {
         as_.Subw(res, src1, rhs);
-        EmitZext32(res, res);
+        if (skip_zext32_) {
+          reg_cache_.ClearHostRegZext32(res);
+        } else {
+          EmitZext32(res, res);
+        }
       }
     } else {
       if (is_64bit) {
         as_.Add(res, src1, rhs);
       } else {
         as_.Addw(res, src1, rhs);
-        EmitZext32(res, res);
+        if (skip_zext32_) {
+          reg_cache_.ClearHostRegZext32(res);
+        } else {
+          EmitZext32(res, res);
+        }
       }
     }
     return res;
@@ -1639,14 +1650,22 @@ LiteTranslator::Register LiteTranslator::AddSubExtendedReg(bool is_sub,
         as_.Sub(res, src1, rhs);
       } else {
         as_.Subw(res, src1, rhs);
-        EmitZext32(res, res);
+        if (skip_zext32_) {
+          reg_cache_.ClearHostRegZext32(res);
+        } else {
+          EmitZext32(res, res);
+        }
       }
     } else {
       if (is_64bit) {
         as_.Add(res, src1, rhs);
       } else {
         as_.Addw(res, src1, rhs);
-        EmitZext32(res, res);
+        if (skip_zext32_) {
+          reg_cache_.ClearHostRegZext32(res);
+        } else {
+          EmitZext32(res, res);
+        }
       }
     }
     return res;
@@ -1919,7 +1938,11 @@ LiteTranslator::Register LiteTranslator::Extr(Register src_n,
       as_.Rori(dst, src_m, lsb);
     } else {
       as_.Roriw(dst, src_m, lsb);
-      EmitZext32(dst, dst);
+      if (skip_zext32_) {
+        reg_cache_.ClearHostRegZext32(dst);
+      } else {
+        EmitZext32(dst, dst);
+      }
     }
     return dst;
   }
@@ -1938,7 +1961,11 @@ LiteTranslator::Register LiteTranslator::Extr(Register src_n,
       as_.Rori(dst, src_m, lsb);
     } else {
       as_.Roriw(dst, src_m, lsb);
-      EmitZext32(dst, dst);
+      if (skip_zext32_) {
+        reg_cache_.ClearHostRegZext32(dst);
+      } else {
+        EmitZext32(dst, dst);
+      }
     }
     return dst;
   }

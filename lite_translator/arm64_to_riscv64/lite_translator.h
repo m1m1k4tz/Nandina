@@ -71,7 +71,8 @@ class LiteTranslator {
                         bool flags_live,
                         bool merge_fallthrough = false,
                         bool side_exit_flags_live = true,
-                        MemOrderingTag mem_ordering = MemOrderingTag::kShared);
+                        MemOrderingTag mem_ordering = MemOrderingTag::kShared,
+                        bool skip_zext32 = false);
   void EndInstruction();
   void FinishRegion(GuestAddr next_pc);
 
@@ -448,6 +449,7 @@ class LiteTranslator {
   uint32_t extra_consumed_bytes_ = 0;
   uint8_t hint_dst_reg_ = 31;
   bool flags_live_ = true;
+  bool skip_zext32_ = false;
   bool merge_fallthrough_ = false;
   bool side_exit_flags_live_ = true;
   MemOrderingTag mem_ordering_ = MemOrderingTag::kShared;
