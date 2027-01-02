@@ -788,15 +788,15 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
     EmitInterpreterFallback(/*ends_region=*/false);
     return;
   }
-  vreg_cache_.FlushReg(args.rn);
-  vreg_cache_.FlushReg(args.rm);
-  vreg_cache_.InvalidateReg(args.rd);
   using Op = Decoder::FpDataProc2Opcode;
   uint8_t op = args.opcode;
   if (op != static_cast<uint8_t>(Op::kFadd) && op != static_cast<uint8_t>(Op::kFsub) &&
       op != static_cast<uint8_t>(Op::kFmul) && op != static_cast<uint8_t>(Op::kFdiv) &&
       op != static_cast<uint8_t>(Op::kFnmul)) {
     // FMAX/FMIN/FMAXNM/FMINNM have subtle NaN/-0 rules; delegate cleanly to interpreter.
+    vreg_cache_.FlushReg(args.rn);
+    vreg_cache_.FlushReg(args.rm);
+    vreg_cache_.InvalidateReg(args.rd);
     EmitInterpreterFallback(/*ends_region=*/false);
     return;
   }
@@ -807,10 +807,34 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
   Asm::FpRegister fm = kFpTmp1;
   Asm::FpRegister fd = kFpTmp2;
   if (use_fcache) {
-    fn = freg_cache_.GetForRead(args.rn, is_double, args.rm, args.rd);
-    fm = freg_cache_.GetForRead(args.rm, is_double, args.rn, args.rd);
+    // Extract lane 0 directly from vreg_cache_ via vfmv.f.s when resident (avoids
+    // flushing the 128-bit vector register to ThreadState::cpu.v[] and reloading).
+    auto get_scalar_fp = [&](uint8_t guest_v, uint8_t pin0, uint8_t pin1) -> Asm::FpRegister {
+      Asm::FpRegister cached = kFpTmp0;
+      if (freg_cache_.TryGetCached(guest_v, is_double, &cached)) {
+        return cached;
+      }
+      int vslot = vreg_cache_.FindSlot(guest_v);
+      if (vslot >= 0) {
+        vreg_cache_.EnsureVtype(is_double ? 2 : 4,
+                                is_double ? Asm::Vsew::kE64 : Asm::Vsew::kE32);
+        Asm::FpRegister dst = freg_cache_.ReserveForWrite(guest_v, is_double, pin0, pin1);
+        as_.VfmvFS(dst, Rv64VectorCache::SlotVReg(static_cast<size_t>(vslot)));
+        return dst;
+      }
+      return freg_cache_.GetForRead(guest_v, is_double, pin0, pin1);
+    };
+    fn = get_scalar_fp(args.rn, args.rm, args.rd);
+    fm = get_scalar_fp(args.rm, args.rn, args.rd);
     fd = freg_cache_.ReserveForWrite(args.rd, is_double, args.rn, args.rm);
   }
+  if (!use_fcache || freg_cache_.FindSlot(args.rn) < 0) {
+    vreg_cache_.FlushReg(args.rn);
+  }
+  if (!use_fcache || freg_cache_.FindSlot(args.rm) < 0) {
+    vreg_cache_.FlushReg(args.rm);
+  }
+  vreg_cache_.InvalidateReg(args.rd);
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume);
   EmitGuardDefaultFpcr(slow);
@@ -901,10 +925,6 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
     EmitInterpreterFallback(/*ends_region=*/false);
     return;
   }
-  vreg_cache_.FlushReg(rn);
-  vreg_cache_.FlushReg(rm);
-  vreg_cache_.FlushReg(ra);
-  vreg_cache_.InvalidateReg(rd);
   bool is_double = (ftype == 0b01);
   const bool use_fcache = freg_cache_.enabled();
   Asm::FpRegister fn = kFpTmp0;
@@ -912,11 +932,39 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
   Asm::FpRegister fa = kFpTmp2;
   Asm::FpRegister fd = kFpTmp3;
   if (use_fcache) {
-    fn = freg_cache_.GetForRead(rn, is_double, rm, ra, rd);
-    fm = freg_cache_.GetForRead(rm, is_double, rn, ra, rd);
-    fa = freg_cache_.GetForRead(ra, is_double, rn, rm, rd);
+    auto get_scalar_fp = [&](uint8_t guest_v,
+                             uint8_t pin0,
+                             uint8_t pin1,
+                             uint8_t pin2) -> Asm::FpRegister {
+      Asm::FpRegister cached = kFpTmp0;
+      if (freg_cache_.TryGetCached(guest_v, is_double, &cached)) {
+        return cached;
+      }
+      int vslot = vreg_cache_.FindSlot(guest_v);
+      if (vslot >= 0) {
+        vreg_cache_.EnsureVtype(is_double ? 2 : 4,
+                                is_double ? Asm::Vsew::kE64 : Asm::Vsew::kE32);
+        Asm::FpRegister dst = freg_cache_.ReserveForWrite(guest_v, is_double, pin0, pin1, pin2);
+        as_.VfmvFS(dst, Rv64VectorCache::SlotVReg(static_cast<size_t>(vslot)));
+        return dst;
+      }
+      return freg_cache_.GetForRead(guest_v, is_double, pin0, pin1, pin2);
+    };
+    fn = get_scalar_fp(rn, rm, ra, rd);
+    fm = get_scalar_fp(rm, rn, ra, rd);
+    fa = get_scalar_fp(ra, rn, rm, rd);
     fd = freg_cache_.ReserveForWrite(rd, is_double, rn, rm, ra);
   }
+  if (!use_fcache || freg_cache_.FindSlot(rn) < 0) {
+    vreg_cache_.FlushReg(rn);
+  }
+  if (!use_fcache || freg_cache_.FindSlot(rm) < 0) {
+    vreg_cache_.FlushReg(rm);
+  }
+  if (!use_fcache || freg_cache_.FindSlot(ra) < 0) {
+    vreg_cache_.FlushReg(ra);
+  }
+  vreg_cache_.InvalidateReg(rd);
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume);
   EmitGuardDefaultFpcr(slow);
