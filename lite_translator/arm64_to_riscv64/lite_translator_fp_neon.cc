@@ -85,6 +85,19 @@ int FindZfaFliIndex(uint64_t bits, bool is_double) {
   return -1;
 }
 
+// Per-instruction ARM64 NaN payload canonicalization & FPSR.IOC traps require
+// extra feq/vmfne + branch checks on every FP op. RV64FD and RVV 1.0 already
+// implement IEEE-754-2008 arithmetic, so default to fast-path (matching box64)
+// and allow opt-in strict NaN payload parity via NANDINA_STRICT_NAN=1.
+// (FCMP unordered NZCV flags, FCVTZS/FCVTZU NaN->0, and FPCR!=0 guards always stay strict.)
+bool StrictFpNanGuardsEnabled() {
+  static const bool kEnabled = []() {
+    const char* env = std::getenv("NANDINA_STRICT_NAN");
+    return env != nullptr && env[0] == '1';
+  }();
+  return kEnabled;
+}
+
 }  // namespace
 
 // Check whether an ARM64 SIMD/FP instruction needs FPCR == 0 (default round-to-nearest-even,
@@ -839,7 +852,9 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
   auto* slow = AddDeferredFallback(resume);
   EmitGuardDefaultFpcr(slow);
 
-  const bool direct_fd = use_fcache && args.rd != args.rn && args.rd != args.rm;
+  const bool strict_nan = StrictFpNanGuardsEnabled();
+  const bool direct_fd =
+      use_fcache && (!strict_nan || (args.rd != args.rn && args.rd != args.rm));
   const Asm::FpRegister fout = direct_fd ? fd : kFpTmp2;
 
   if (is_double) {
@@ -865,10 +880,12 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
         as_.FnegD(fout, fout);
         break;
     }
-    // If result is NaN (either NaN input payload or 0/0, inf-inf, 0*inf), defer to
-    // interpreter for bit-exact ARM NaN propagation and FPSR.IOC updates.
-    as_.FeqD(Rv64RegisterCache::kScratchReg, fout, fout);
-    as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    if (strict_nan) {
+      // If result is NaN (either NaN input payload or 0/0, inf-inf, 0*inf), defer to
+      // interpreter for bit-exact ARM NaN propagation and FPSR.IOC updates.
+      as_.FeqD(Rv64RegisterCache::kScratchReg, fout, fout);
+      as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    }
     if (use_fcache) {
       if (!direct_fd) {
         as_.FmvD(fd, kFpTmp2);
@@ -900,8 +917,10 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
         as_.FnegS(fout, fout);
         break;
     }
-    as_.FeqS(Rv64RegisterCache::kScratchReg, fout, fout);
-    as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    if (strict_nan) {
+      as_.FeqS(Rv64RegisterCache::kScratchReg, fout, fout);
+      as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    }
     if (use_fcache) {
       if (!direct_fd) {
         as_.FmvS(fd, kFpTmp2);
@@ -969,7 +988,9 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
   auto* slow = AddDeferredFallback(resume);
   EmitGuardDefaultFpcr(slow);
 
-  const bool direct_fd = use_fcache && rd != rn && rd != rm && rd != ra;
+  const bool strict_nan = StrictFpNanGuardsEnabled();
+  const bool direct_fd =
+      use_fcache && (!strict_nan || (rd != rn && rd != rm && rd != ra));
   const Asm::FpRegister fout = direct_fd ? fd : kFpTmp3;
 
   // ARM64 -> RV64 FMA sign mapping:
@@ -992,8 +1013,10 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
     } else {
       as_.FmsubD(fout, fn, fm, fa, Asm::Rounding::kRne);
     }
-    as_.FeqD(Rv64RegisterCache::kScratchReg, fout, fout);
-    as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    if (strict_nan) {
+      as_.FeqD(Rv64RegisterCache::kScratchReg, fout, fout);
+      as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    }
     if (use_fcache) {
       if (!direct_fd) {
         as_.FmvD(fd, kFpTmp3);
@@ -1017,8 +1040,10 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
     } else {
       as_.FmsubS(fout, fn, fm, fa, Asm::Rounding::kRne);
     }
-    as_.FeqS(Rv64RegisterCache::kScratchReg, fout, fout);
-    as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    if (strict_nan) {
+      as_.FeqS(Rv64RegisterCache::kScratchReg, fout, fout);
+      as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+    }
     if (use_fcache) {
       if (!direct_fd) {
         as_.FmvS(fd, kFpTmp3);
@@ -1524,9 +1549,10 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
       EmitLoadVReg(&as_, as_.v2, args.rm, lane_size);
     }
 
+    const bool strict_nan = StrictFpNanGuardsEnabled();
     const bool direct_vd =
         use_cache && (args.opcode != Op::kFmlaV && args.opcode != Op::kFmlsV) &&
-        args.rd != args.rn && args.rd != args.rm;
+        (!strict_nan || (args.rd != args.rn && args.rd != args.rm));
     const Asm::VRegister vout = direct_vd ? vd_cached : as_.v3;
 
     switch (args.opcode) {
@@ -1544,6 +1570,10 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         break;
       case Op::kFmlaV:
         if (use_cache) {
+          if (!strict_nan) {
+            as_.VfmaccVV(vd_cached, vn, vm);
+            break;
+          }
           as_.VmvVV(as_.v3, vd_cached);
         } else {
           EmitLoadVReg(&as_, as_.v3, args.rd, lane_size);
@@ -1552,6 +1582,10 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         break;
       case Op::kFmlsV:
         if (use_cache) {
+          if (!strict_nan) {
+            as_.VfnmsacVV(vd_cached, vn, vm);
+            break;
+          }
           as_.VmvVV(as_.v3, vd_cached);
         } else {
           EmitLoadVReg(&as_, as_.v3, args.rd, lane_size);
@@ -1562,15 +1596,18 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         break;
     }
 
-    // Check if any output lane is NaN (vout != vout -> mask nonzero) and fall back
-    // to interpreter for bit-exact ARM NaN payload propagation and FPSR.IOC.
-    as_.VmfneVV(as_.v0, vout, vout);
-    as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
-    as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
-    as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
+    if (strict_nan) {
+      // Check if any output lane is NaN (vout != vout -> mask nonzero) and fall back
+      // to interpreter for bit-exact ARM NaN payload propagation and FPSR.IOC.
+      as_.VmfneVV(as_.v0, vout, vout);
+      as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
+      as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
+      as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
+    }
 
     if (use_cache) {
-      if (!direct_vd) {
+      if (!direct_vd &&
+          (strict_nan || (args.opcode != Op::kFmlaV && args.opcode != Op::kFmlsV))) {
         as_.VmvVV(vd_cached, as_.v3);
       }
       vreg_cache_.MarkDirty(args.rd);
@@ -2620,9 +2657,10 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
     EmitLoadVReg(&as_, as_.v1, args.rn, lane_size);
   }
 
+  const bool strict_nan = StrictFpNanGuardsEnabled();
   const bool direct_vd =
-      use_cache && args.opcode == Op::kFmul && args.rd != args.rn &&
-      (scalar_fp_from_cache || args.rd != args.rm);
+      use_cache && args.opcode == Op::kFmul &&
+      (!strict_nan || (args.rd != args.rn && (scalar_fp_from_cache || args.rd != args.rm)));
   const Asm::VRegister vout = direct_vd ? vd_cached : as_.v3;
 
   switch (args.opcode) {
@@ -2631,6 +2669,10 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
       break;
     case Op::kFmla:
       if (use_cache) {
+        if (!strict_nan) {
+          as_.VfmaccVF(vd_cached, scalar_fp, vn);
+          break;
+        }
         as_.VmvVV(as_.v3, vd_cached);
       } else {
         EmitLoadVReg(&as_, as_.v3, args.rd, lane_size);
@@ -2639,6 +2681,10 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
       break;
     case Op::kFmls:
       if (use_cache) {
+        if (!strict_nan) {
+          as_.VfnmsacVF(vd_cached, scalar_fp, vn);
+          break;
+        }
         as_.VmvVV(as_.v3, vd_cached);
       } else {
         EmitLoadVReg(&as_, as_.v3, args.rd, lane_size);
@@ -2649,17 +2695,19 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
       break;
   }
 
-  // NaN guard: fall back to interpreter for bit-exact ARM NaN payloads and FPSR.IOC.
-  as_.VmfneVV(as_.v0, vout, vout);
-  as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
-  as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
-  as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
+  if (strict_nan) {
+    // NaN guard: fall back to interpreter for bit-exact ARM NaN payloads and FPSR.IOC.
+    as_.VmfneVV(as_.v0, vout, vout);
+    as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
+    as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
+    as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
+  }
 
   if (scalar_fp_from_cache && args.rd == args.rm) {
     freg_cache_.InvalidateReg(args.rd);
   }
   if (use_cache) {
-    if (!direct_vd) {
+    if (!direct_vd && (strict_nan || args.opcode == Op::kFmul)) {
       as_.VmvVV(vd_cached, as_.v3);
     }
     vreg_cache_.MarkDirty(args.rd);
