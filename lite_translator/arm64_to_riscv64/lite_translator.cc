@@ -628,7 +628,14 @@ void LiteTranslator::EmitDeferredStubs() {
             .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
 
     // If InterpretSingleInsn ran with non-default FPCR (e.g. FZ/DN/rounding mode),
-    // exit cleanly instead of resuming into a region that assumes cached_fpcr == 0.
+    // or if the slowpath explicitly requested region exit (e.g. unordered FCMP
+    // where kFlagsFpUnordered has V=1), exit cleanly to `insn_pc + 4`.
+    if (fb.exit_after_interpret) {
+      EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, fb.insn_pc + 4);
+      EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+      as_.Jr(as_.t1);
+      continue;
+    }
     auto* resume_inline = as_.MakeLabel();
     as_.Lwu(as_.t0,
             {.base = Rv64RegisterCache::kStateReg,
@@ -727,7 +734,8 @@ void LiteTranslator::EmitInterpreterFallback(bool ends_region) {
   }
 }
 
-LiteTranslator::Asm::Label* LiteTranslator::AddDeferredFallback(Asm::Label* resume_label) {
+LiteTranslator::Asm::Label* LiteTranslator::AddDeferredFallback(Asm::Label* resume_label,
+                                                                bool exit_after_interpret) {
   auto* slow = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
   auto vmapped = vreg_cache_.CaptureMappedEntries();
@@ -755,7 +763,8 @@ LiteTranslator::Asm::Label* LiteTranslator::AddDeferredFallback(Asm::Label* resu
                                                  vreg_cache_.has_vtype(),
                                                  vreg_cache_.cur_vl(),
                                                  vreg_cache_.cur_sew(),
-                                                 vreg_cache_.cur_lmul()});
+                                                 vreg_cache_.cur_lmul(),
+                                                 exit_after_interpret});
   return slow;
 }
 

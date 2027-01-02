@@ -901,7 +901,7 @@ void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
     }
   }
   auto* resume = as_.MakeLabel();
-  auto* slow = AddDeferredFallback(resume);
+  auto* slow = AddDeferredFallback(resume, /*exit_after_interpret=*/true);
   EmitGuardDefaultFpcr(slow);
 
   if (is_double) {
@@ -926,11 +926,13 @@ void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
     }
   }
 
-  // Check for unordered (NaN): if either operand is NaN, branch to slowpath so
-  // interpreter sets kFlagsFpUnordered AND FPSR.IOC when applicable.
-  ScopedTemp eq(&reg_cache_);
-  ScopedTemp lt(&reg_cache_);
-  ScopedTemp gt(&reg_cache_);
+  // Write ordered compare bits directly into lazy flag regs (s9 = lt, s10 = eq)
+  // so subsequent B.cond / CSEL / FCSEL avoid packing/storing/reloading cpu.flags.
+  // If eq == 0 && lt == 0 && gt == 0 -> unordered (NaN): branch to slowpath so
+  // interpreter sets kFlagsFpUnordered AND FPSR.IOC and exits to pc_ + 4.
+  Register lt = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register eq = Rv64RegisterCache::kLazyFlagRhsReg;
+  Register gt = Rv64RegisterCache::kScratchReg;
   if (is_double) {
     as_.FeqD(eq, fn, fm);
     as_.FltD(lt, fn, fm);
@@ -941,24 +943,14 @@ void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
     as_.FltS(gt, fm, fn);
   }
 
-  // If eq == 0 && lt == 0 && gt == 0 -> unordered (NaN).
-  as_.Or(Rv64RegisterCache::kScratchReg, eq, lt);
-  as_.Or(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, gt);
-  as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
-
-  // Ordered FCMP flags (canonical 0xC101):
-  //   equal     : Z|C  (eq=1, lt=0, gt=0)
-  //   less      : N    (eq=0, lt=1, gt=0)
-  //   greater   : C    (eq=0, lt=0, gt=1)
-  // Note: C = eq | gt, Z = eq, N = lt, V = 0!
-  as_.Or(gt, eq, gt);
-  as_.Slli(gt, gt, kFlagCBit);
-  as_.Slli(eq, eq, kFlagZBit);
-  as_.Slli(lt, lt, kFlagNBit);
   as_.Or(gt, gt, eq);
   as_.Or(gt, gt, lt);
-  as_.Sh(gt, {.base = Rv64RegisterCache::kStateReg,
-              .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
+  as_.Beqz(gt, *slow);
+
+  if (flags_live_) {
+    as_.Li(Rv64RegisterCache::kLazyFlagOpReg, static_cast<int64_t>(Rv64LazyFlagOp::kFpOrd));
+    lazy_flag_op_ = Rv64LazyFlagOp::kFpOrd;
+  }
   as_.Bind(resume);
 }
 
@@ -1635,20 +1627,27 @@ void LiteTranslator::AdvSimdTableLookup(uint8_t rd,
                                 : (EmitLoadVReg(&as_, as_.v1, rn, 0), as_.v1);
   Asm::VRegister vm = use_cache ? vreg_cache_.GetForRead128(rm, 0, rn, rd)
                                 : (EmitLoadVReg(&as_, as_.v2, rm, 0), as_.v2);
-  as_.VrgatherVV(as_.v3, vn, vm);
+  const bool need_oob_zero = (device_arch_info::GetRiscv64Capabilities().vlen_bits != 128);
+  const bool direct_vd = use_cache && rd != rn && rd != rm;
+  Asm::VRegister vd = direct_vd ? vreg_cache_.AcquireForWrite128(rd, 0, rn, rm) : as_.v3;
+  as_.VrgatherVV(vd, vn, vm);
   // Preserve 128-bit ASIMD upper-vector-register invariant on VLEN >= 256:
   // when VLMAX > 16, vrgather.vv with index in [16..VLMAX-1] would read stale
   // upper lanes [VLEN-1:128] of v1 instead of returning 0. Force any lane with
   // unsigned index > 15 to 0 so TBL is bit-exact across VLEN=128/256/512.
-  as_.VmsgtuVI(as_.v0, vm, 15);
-  as_.VmergeVIM(as_.v3, as_.v3, 0);
+  if (need_oob_zero) {
+    as_.VmsgtuVI(as_.v0, vm, 15);
+    as_.VmergeVIM(vd, vd, 0);
+  }
   if (use_cache) {
-    as_.VmvVV(vreg_cache_.AcquireForWrite128(rd, 0), as_.v3);
+    if (!direct_vd) {
+      as_.VmvVV(vreg_cache_.AcquireForWrite128(rd, 0), vd);
+    }
   } else {
     if (!q) {
       vreg_cache_.EnsureVtype(8, Asm::Vsew::kE8);
     }
-    EmitStoreVReg(&as_, as_.v3, rd, 0, q);
+    EmitStoreVReg(&as_, vd, rd, 0, q);
   }
 }
 
@@ -1849,25 +1848,60 @@ void LiteTranslator::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs& args)
     if (args.opcode == Op::kUaddl || args.opcode == Op::kSaddl ||
         args.opcode == Op::kUsubl || args.opcode == Op::kSsubl ||
         args.opcode == Op::kUmull || args.opcode == Op::kSmull) {
-      vreg_cache_.FlushReg(args.rn);
-      vreg_cache_.FlushReg(args.rm);
-      vreg_cache_.EnsureVtype(vl, narrow_sew, Asm::Vlmul::kMf2);
-      emit_vle(as_.v1, args.rn, args.size, narrow_off);
-      emit_vle(as_.v2, args.rm, args.size, narrow_off);
-      switch (args.opcode) {
-        case Op::kUaddl: as_.VwadduVV(as_.v3, as_.v1, as_.v2); break;
-        case Op::kSaddl: as_.VwaddVV(as_.v3, as_.v1, as_.v2); break;
-        case Op::kUsubl: as_.VwsubuVV(as_.v3, as_.v1, as_.v2); break;
-        case Op::kSsubl: as_.VwsubVV(as_.v3, as_.v1, as_.v2); break;
-        case Op::kUmull: as_.VwmuluVV(as_.v3, as_.v1, as_.v2); break;
-        case Op::kSmull: as_.VwmulVV(as_.v3, as_.v1, as_.v2); break;
-        default: break;
-      }
-      vreg_cache_.EnsureVtype(vl, wide_sew, Asm::Vlmul::kM1);
-      if (vreg_cache_.enabled()) {
-        as_.VmvVV(vreg_cache_.AcquireForWrite128(args.rd, static_cast<uint8_t>(args.size + 1)),
-                  as_.v3);
+      const bool use_cache = vreg_cache_.enabled();
+      Asm::VRegister vs1 = as_.v1;
+      Asm::VRegister vs2 = as_.v2;
+      if (use_cache) {
+        const uint8_t full_vl = static_cast<uint8_t>(16u >> args.size);
+        vreg_cache_.EnsureVtype(full_vl, narrow_sew, Asm::Vlmul::kM1);
+        Asm::VRegister vn_full = vreg_cache_.GetForRead128(args.rn, args.size, args.rm, args.rd);
+        Asm::VRegister vm_full = vreg_cache_.GetForRead128(args.rm, args.size, args.rn, args.rd);
+        const bool direct_vd = (args.rd != args.rn && args.rd != args.rm);
+        Asm::VRegister vd =
+            direct_vd ? vreg_cache_.ReserveForWrite128(
+                            args.rd, static_cast<uint8_t>(args.size + 1), args.rn, args.rm)
+                      : as_.v3;
+        if (!args.q) {
+          vs1 = vn_full;
+          vs2 = vm_full;
+        } else {
+          // For *L2 (upper half), slide upper 64 bits down into low 64 bits.
+          as_.VslidedownVI(as_.v1, vn_full, vl);
+          as_.VslidedownVI(as_.v2, vm_full, vl);
+        }
+        vreg_cache_.EnsureVtype(vl, narrow_sew, Asm::Vlmul::kMf2);
+        switch (args.opcode) {
+          case Op::kUaddl: as_.VwadduVV(vd, vs1, vs2); break;
+          case Op::kSaddl: as_.VwaddVV(vd, vs1, vs2); break;
+          case Op::kUsubl: as_.VwsubuVV(vd, vs1, vs2); break;
+          case Op::kSsubl: as_.VwsubVV(vd, vs1, vs2); break;
+          case Op::kUmull: as_.VwmuluVV(vd, vs1, vs2); break;
+          case Op::kSmull: as_.VwmulVV(vd, vs1, vs2); break;
+          default: break;
+        }
+        if (direct_vd) {
+          vreg_cache_.MarkDirty(args.rd);
+        } else {
+          vreg_cache_.EnsureVtype(vl, wide_sew, Asm::Vlmul::kM1);
+          as_.VmvVV(vreg_cache_.AcquireForWrite128(args.rd, static_cast<uint8_t>(args.size + 1)),
+                    as_.v3);
+        }
       } else {
+        vreg_cache_.FlushReg(args.rn);
+        vreg_cache_.FlushReg(args.rm);
+        vreg_cache_.EnsureVtype(vl, narrow_sew, Asm::Vlmul::kMf2);
+        emit_vle(as_.v1, args.rn, args.size, narrow_off);
+        emit_vle(as_.v2, args.rm, args.size, narrow_off);
+        switch (args.opcode) {
+          case Op::kUaddl: as_.VwadduVV(as_.v3, as_.v1, as_.v2); break;
+          case Op::kSaddl: as_.VwaddVV(as_.v3, as_.v1, as_.v2); break;
+          case Op::kUsubl: as_.VwsubuVV(as_.v3, as_.v1, as_.v2); break;
+          case Op::kSsubl: as_.VwsubVV(as_.v3, as_.v1, as_.v2); break;
+          case Op::kUmull: as_.VwmuluVV(as_.v3, as_.v1, as_.v2); break;
+          case Op::kSmull: as_.VwmulVV(as_.v3, as_.v1, as_.v2); break;
+          default: break;
+        }
+        vreg_cache_.EnsureVtype(vl, wide_sew, Asm::Vlmul::kM1);
         emit_vse(as_.v3, args.rd, static_cast<uint8_t>(args.size + 1), 0);
       }
       return;
@@ -2222,21 +2256,62 @@ void LiteTranslator::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArgs& args)
 
   if (args.opcode == Op::kShrn && esize_log2 <= 2) {
     const uint8_t vl = static_cast<uint8_t>(8u >> esize_log2);
+    const uint8_t full_vl = static_cast<uint8_t>(16u >> esize_log2);
     const uint8_t rshift = static_cast<uint8_t>((2u * esize) - immhb);
     const int32_t dst_off = args.q ? 8 : 0;
-    if (args.q) {
-      vreg_cache_.FlushReg(args.rd);
+    const Asm::Vsew narrow_sew = sew_for(esize_log2);
+    const Asm::Vsew wide_sew = sew_for(static_cast<uint8_t>(esize_log2 + 1));
+
+    if (vreg_cache_.enabled()) {
+      vreg_cache_.EnsureVtype(vl, wide_sew, Asm::Vlmul::kM1);
+      Asm::VRegister vn = vreg_cache_.GetForRead128(args.rn, static_cast<uint8_t>(esize_log2 + 1),
+                                                    args.rd);
+      if (!args.q) {
+        // SHRN (low half, zero upper 64 bits): keep result resident in vreg_cache_.
+        const bool direct_vd = (args.rd != args.rn);
+        Asm::VRegister vd = direct_vd ? vreg_cache_.AcquireForWrite128(args.rd, esize_log2, args.rn)
+                                      : as_.v3;
+        vreg_cache_.EnsureVtype(vl, narrow_sew, Asm::Vlmul::kMf2);
+        if (rshift < 32) {
+          as_.VnsrlWI(vd, vn, rshift);
+        } else {
+          as_.Li(Rv64RegisterCache::kScratchReg, rshift);
+          as_.VnsrlWX(vd, vn, Rv64RegisterCache::kScratchReg);
+        }
+        vreg_cache_.EnsureVtype(full_vl, narrow_sew, Asm::Vlmul::kM1);
+        as_.VmvVI(as_.v1, 0);
+        // RVV vslideup preserves elements [0..vl-1] undisturbed and zeroes [vl..full_vl-1].
+        as_.VslideupVI(vd, as_.v1, vl);
+        if (!direct_vd) {
+          as_.VmvVV(vreg_cache_.AcquireForWrite128(args.rd, esize_log2), as_.v3);
+        }
+      } else {
+        // SHRN2 (high half, preserve low 64 bits of rd): keep result resident in vreg_cache_.
+        vreg_cache_.EnsureVtype(full_vl, narrow_sew, Asm::Vlmul::kM1);
+        Asm::VRegister vd = vreg_cache_.GetForRead128(args.rd, esize_log2, args.rn);
+        vreg_cache_.EnsureVtype(vl, narrow_sew, Asm::Vlmul::kMf2);
+        if (rshift < 32) {
+          as_.VnsrlWI(as_.v3, vn, rshift);
+        } else {
+          as_.Li(Rv64RegisterCache::kScratchReg, rshift);
+          as_.VnsrlWX(as_.v3, vn, Rv64RegisterCache::kScratchReg);
+        }
+        vreg_cache_.EnsureVtype(full_vl, narrow_sew, Asm::Vlmul::kM1);
+        as_.VslideupVI(vd, as_.v3, vl);
+        vreg_cache_.MarkDirty(args.rd);
+      }
+      return;
     }
-    vreg_cache_.EnsureVtype(vl, sew_for(static_cast<uint8_t>(esize_log2 + 1)), Asm::Vlmul::kM1);
-    Asm::VRegister vn = vreg_cache_.enabled()
-                            ? vreg_cache_.GetForRead128(args.rn, static_cast<uint8_t>(esize_log2 + 1))
-                            : (emit_vle(as_.v1, args.rn, static_cast<uint8_t>(esize_log2 + 1), 0), as_.v1);
-    vreg_cache_.EnsureVtype(vl, sew_for(esize_log2), Asm::Vlmul::kMf2);
+
+    vreg_cache_.FlushReg(args.rd);
+    vreg_cache_.EnsureVtype(vl, wide_sew, Asm::Vlmul::kM1);
+    emit_vle(as_.v1, args.rn, static_cast<uint8_t>(esize_log2 + 1), 0);
+    vreg_cache_.EnsureVtype(vl, narrow_sew, Asm::Vlmul::kMf2);
     if (rshift < 32) {
-      as_.VnsrlWI(as_.v3, vn, rshift);
+      as_.VnsrlWI(as_.v3, as_.v1, rshift);
     } else {
       as_.Li(Rv64RegisterCache::kScratchReg, rshift);
-      as_.VnsrlWX(as_.v3, vn, Rv64RegisterCache::kScratchReg);
+      as_.VnsrlWX(as_.v3, as_.v1, Rv64RegisterCache::kScratchReg);
     }
     vreg_cache_.InvalidateReg(args.rd);
     emit_vse(as_.v3, args.rd, esize_log2, dst_off);

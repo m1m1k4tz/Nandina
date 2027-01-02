@@ -200,6 +200,21 @@ void LiteTranslator::EmitMaterializeLazyFlagsForOp(Rv64LazyFlagOp op) {
     case Rv64LazyFlagOp::kLogic32:
       EmitPackNzcvLogicUnconditional(lhs, /*is_64bit=*/false);
       break;
+    case Rv64LazyFlagOp::kFpOrd: {
+      // Ordered FP compare: eq (rhs) -> Z|C, lt (lhs) -> N, else (gt) -> C.
+      //   C = !lt, Z = eq, N = lt, V = 0
+      ScopedTemp flags(&reg_cache_);
+      Register scr = Rv64RegisterCache::kScratchReg;
+      as_.Xori(flags, lhs, 1);
+      as_.Slli(flags, flags, kFlagCBit);
+      as_.Slli(scr, rhs, kFlagZBit);
+      as_.Or(flags, flags, scr);
+      as_.Slli(scr, lhs, kFlagNBit);
+      as_.Or(flags, flags, scr);
+      as_.Sh(flags, {.base = Rv64RegisterCache::kStateReg,
+                     .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
+      break;
+    }
     case Rv64LazyFlagOp::kNone:
       return;
   }
@@ -222,6 +237,46 @@ void LiteTranslator::EmitEvalLazyCondition(Register dst, Rv64LazyFlagOp op, Cond
   Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
   Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
   Register scr = Rv64RegisterCache::kScratchReg;
+
+  if (op == Rv64LazyFlagOp::kFpOrd) {
+    // Ordered FP compare: lhs = lt (0/1), rhs = eq (0/1), gt = !(lt | eq).
+    //   N = lt, Z = eq, C = !lt, V = 0
+    switch (cond) {
+      case Condition::kEq:
+        as_.Mv(dst, rhs);
+        return;
+      case Condition::kNe:
+        as_.Xori(dst, rhs, 1);
+        return;
+      case Condition::kMi:
+      case Condition::kLt:
+      case Condition::kCc:
+        as_.Mv(dst, lhs);
+        return;
+      case Condition::kPl:
+      case Condition::kGe:
+      case Condition::kCs:
+        as_.Xori(dst, lhs, 1);
+        return;
+      case Condition::kHi:
+      case Condition::kGt:
+        as_.Or(dst, lhs, rhs);
+        as_.Seqz(dst, dst);
+        return;
+      case Condition::kLs:
+      case Condition::kLe:
+        as_.Or(dst, lhs, rhs);
+        return;
+      case Condition::kVs:
+        as_.Li(dst, int64_t{0});
+        return;
+      case Condition::kVc:
+      case Condition::kAl:
+      case Condition::kNv:
+        as_.Li(dst, int64_t{1});
+        return;
+    }
+  }
 
   if (op == Rv64LazyFlagOp::kSub64 || op == Rv64LazyFlagOp::kSub32) {
     bool is_64 = (op == Rv64LazyFlagOp::kSub64);
@@ -531,6 +586,46 @@ void LiteTranslator::EmitBranchOnLazyCondition(Rv64LazyFlagOp op,
   Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
   Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
   Register scr = Rv64RegisterCache::kScratchReg;
+
+  if (op == Rv64LazyFlagOp::kFpOrd) {
+    // Ordered FP compare: lhs = lt (0/1), rhs = eq (0/1), gt = !(lt | eq).
+    //   N = lt, Z = eq, C = !lt, V = 0
+    switch (cond) {
+      case Condition::kEq:
+        as_.Bnez(rhs, target);
+        return;
+      case Condition::kNe:
+        as_.Beqz(rhs, target);
+        return;
+      case Condition::kMi:
+      case Condition::kLt:
+      case Condition::kCc:
+        as_.Bnez(lhs, target);
+        return;
+      case Condition::kPl:
+      case Condition::kGe:
+      case Condition::kCs:
+        as_.Beqz(lhs, target);
+        return;
+      case Condition::kHi:
+      case Condition::kGt:
+        as_.Or(scr, lhs, rhs);
+        as_.Beqz(scr, target);
+        return;
+      case Condition::kLs:
+      case Condition::kLe:
+        as_.Or(scr, lhs, rhs);
+        as_.Bnez(scr, target);
+        return;
+      case Condition::kVs:
+        return;  // Never taken (V == 0).
+      case Condition::kVc:
+      case Condition::kAl:
+      case Condition::kNv:
+        as_.Jal(as_.zero, target);
+        return;
+    }
+  }
 
   if (op == Rv64LazyFlagOp::kSub64 || op == Rv64LazyFlagOp::kSub32) {
     bool is_64 = (op == Rv64LazyFlagOp::kSub64);

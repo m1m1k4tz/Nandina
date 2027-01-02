@@ -295,6 +295,7 @@ class LiteTranslator {
     uint8_t vtype_vl;
     Asm::Vsew vtype_sew;
     Asm::Vlmul vtype_lmul;
+    bool exit_after_interpret = false;
   };
 
   struct RecoveryStub {
@@ -334,7 +335,7 @@ class LiteTranslator {
   // Schedule an out-of-line Tier-0 interpreter fallback stub at region end.
   // Returns the slowpath label to branch to; execution resumes at `resume_label`
   // with all mapped GPRs reloaded and `kTpidrReg` restored.
-  Asm::Label* AddDeferredFallback(Asm::Label* resume_label);
+  Asm::Label* AddDeferredFallback(Asm::Label* resume_label, bool exit_after_interpret = false);
 
   // Register a SIGSEGV recovery point on the next memory instruction.
   // If it faults, the recovery stub flushes dirty GPRs and re-enters the interpreter

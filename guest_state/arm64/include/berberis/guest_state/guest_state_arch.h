@@ -187,6 +187,11 @@ enum class Rv64LazyFlagOp : uint8_t {
   kSub32 = 4,
   kLogic64 = 5,
   kLogic32 = 6,
+  // Ordered floating-point compare (FCMP/FCMPE with !isnan(a) && !isnan(b)):
+  //   s9  = lt (a < b ? 1 : 0)
+  //   s10 = eq (a == b ? 1 : 0)
+  //   gt  = !(lt | eq)
+  kFpOrd = 7,
 };
 
 inline constexpr uint8_t kRv64LazyFlagOpRegIdx = 24;   // s8 / x24
@@ -195,7 +200,7 @@ inline constexpr uint8_t kRv64LazyFlagRhsRegIdx = 26;  // s10 / x26
 
 constexpr bool IsValidRv64LazyFlagOp(uint64_t raw_op) {
   return raw_op >= static_cast<uint64_t>(Rv64LazyFlagOp::kAdd64) &&
-         raw_op <= static_cast<uint64_t>(Rv64LazyFlagOp::kLogic32);
+         raw_op <= static_cast<uint64_t>(Rv64LazyFlagOp::kFpOrd);
 }
 
 constexpr uint16_t ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp op,
@@ -249,11 +254,25 @@ constexpr uint16_t ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp op,
       uint16_t z = (res == 0) ? kFlagZMask : 0;
       return static_cast<uint16_t>(n | z);
     }
+    case Rv64LazyFlagOp::kFpOrd: {
+      if (rhs != 0) {
+        return static_cast<uint16_t>(kFlagZMask | kFlagCMask);
+      }
+      if (lhs != 0) {
+        return kFlagNMask;
+      }
+      return kFlagCMask;
+    }
     case Rv64LazyFlagOp::kNone:
       break;
   }
   return 0;
 }
+
+static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kFpOrd, 0, 1) ==
+              (kFlagZMask | kFlagCMask));
+static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kFpOrd, 1, 0) == kFlagNMask);
+static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kFpOrd, 0, 0) == kFlagCMask);
 
 static_assert(ReconstructFlagsFromRv64LazyState(Rv64LazyFlagOp::kSub64, 5, 5) ==
               (kFlagZMask | kFlagCMask));
