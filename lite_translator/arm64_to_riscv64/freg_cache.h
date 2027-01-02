@@ -210,6 +210,42 @@ class Rv64FpRegCache {
     }
   }
 
+  bool MatchesLoopEntry(const std::vector<SavedFEntry>& loop_entry) const {
+    if (!enabled_ || loop_entry.empty()) {
+      return false;
+    }
+    for (const auto& e : loop_entry) {
+      int slot = FindSlot(e.guest_v);
+      if (slot < 0 || static_cast<uint8_t>(slot) != e.slot ||
+          entries_[slot].is_double != e.is_double) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Flushes any dirty cached scalar FP register NOT in `loop_entry`.
+  void FlushExtrasOutsideLoopEntry(const std::vector<SavedFEntry>& loop_entry) {
+    if (!enabled_ || dirty_mask_ == 0) {
+      return;
+    }
+    for (size_t i = 0; i < kNumCacheFRegs; ++i) {
+      if (entries_[i].guest_v == kInvalidGuestV || !entries_[i].dirty) {
+        continue;
+      }
+      bool in_entry = false;
+      for (const auto& e : loop_entry) {
+        if (e.guest_v == entries_[i].guest_v) {
+          in_entry = true;
+          break;
+        }
+      }
+      if (!in_entry) {
+        FlushSlot(i);
+      }
+    }
+  }
+
   void FlushAll() {
     FlushDirty();
     InvalidateAll();

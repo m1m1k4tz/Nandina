@@ -132,7 +132,10 @@ LiteTranslator::LiteTranslator(MachineCode* machine_code,
 
 void LiteTranslator::StartRegion(GuestAddr start_pc,
                                  uint32_t loop_preload_gpr_mask,
-                                 bool loop_kills_flags_before_read) {
+                                 bool loop_kills_flags_before_read,
+                                 uint32_t loop_preload_vreg_mask,
+                                 uint32_t loop_preload_freg_s_mask,
+                                 uint32_t loop_preload_freg_d_mask) {
   start_pc_ = start_pc;
   pc_ = start_pc;
   extra_consumed_bytes_ = 0;
@@ -145,6 +148,8 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
   loop_preload_label_ = nullptr;
   loop_header_label_ = nullptr;
   loop_entry_snapshot_.clear();
+  loop_vreg_snapshot_.clear();
+  loop_freg_snapshot_.clear();
   estimated_epilogue_bytes_ = 256;
   deferred_fallbacks_.clear();
   recovery_stubs_.clear();
@@ -220,6 +225,25 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
       }
       reg_cache_.MarkAllMappedDirty();
       loop_entry_snapshot_ = reg_cache_.CaptureMappedEntries();
+    }
+    if (loop_preload_vreg_mask != 0 && vreg_cache_.enabled()) {
+      for (uint8_t v = 0; v < 32; ++v) {
+        if ((loop_preload_vreg_mask & (1u << v)) != 0) {
+          (void)vreg_cache_.GetForRead128(v, /*elem_size_log2=*/3);
+        }
+      }
+      loop_vreg_snapshot_ = vreg_cache_.CaptureMappedEntries();
+    }
+    if ((loop_preload_freg_s_mask != 0 || loop_preload_freg_d_mask != 0) &&
+        freg_cache_.enabled()) {
+      for (uint8_t f = 0; f < 32; ++f) {
+        if ((loop_preload_freg_s_mask & (1u << f)) != 0) {
+          (void)freg_cache_.GetForRead(f, /*is_double=*/false);
+        } else if ((loop_preload_freg_d_mask & (1u << f)) != 0) {
+          (void)freg_cache_.GetForRead(f, /*is_double=*/true);
+        }
+      }
+      loop_freg_snapshot_ = freg_cache_.CaptureMappedEntries();
     }
     loop_header_label_ = as_.MakeLabel();
     as_.Bind(loop_header_label_);
@@ -1313,10 +1337,14 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
     return;
   }
 
+  const bool vreg_loop_ok =
+      loop_vreg_snapshot_.empty() || vreg_cache_.MatchesLoopEntry(loop_vreg_snapshot_);
+  const bool freg_loop_ok =
+      loop_freg_snapshot_.empty() || freg_cache_.MatchesLoopEntry(loop_freg_snapshot_);
   const bool is_loop_carried_backedge =
       (taken_pc == start_pc_ && params_.allow_in_region_loops &&
        loop_header_label_ != nullptr && !loop_entry_snapshot_.empty() &&
-       reg_cache_.MatchesLoopEntry(loop_entry_snapshot_));
+       reg_cache_.MatchesLoopEntry(loop_entry_snapshot_) && vreg_loop_ok && freg_loop_ok);
 
   if (fused_cmp.valid &&
       ((!flags_live_) || (is_loop_carried_backedge && loop_kills_flags_before_read_))) {
@@ -1326,8 +1354,16 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
     auto* taken_label = as_.MakeLabel();
     std::vector<Rv64RegisterCache::SavedEntry> loop_flush_entries;
     if (is_loop_carried_backedge) {
-      vreg_cache_.FlushAll();
-      freg_cache_.FlushAll();
+      if (loop_vreg_snapshot_.empty()) {
+        vreg_cache_.FlushAll();
+      } else {
+        vreg_cache_.FlushExtrasOutsideLoopEntry(loop_vreg_snapshot_);
+      }
+      if (loop_freg_snapshot_.empty()) {
+        freg_cache_.FlushAll();
+      } else {
+        freg_cache_.FlushExtrasOutsideLoopEntry(loop_freg_snapshot_);
+      }
       reg_cache_.FlushExtrasOutsideLoopEntry(loop_entry_snapshot_);
       loop_flush_entries = reg_cache_.CaptureMappedEntries();
     } else {
@@ -1378,8 +1414,16 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   }
 
   if (is_loop_carried_backedge) {
-    vreg_cache_.FlushAll();
-  freg_cache_.FlushAll();
+    if (loop_vreg_snapshot_.empty()) {
+      vreg_cache_.FlushAll();
+    } else {
+      vreg_cache_.FlushExtrasOutsideLoopEntry(loop_vreg_snapshot_);
+    }
+    if (loop_freg_snapshot_.empty()) {
+      freg_cache_.FlushAll();
+    } else {
+      freg_cache_.FlushExtrasOutsideLoopEntry(loop_freg_snapshot_);
+    }
   }
   auto* taken_label = as_.MakeLabel();
   std::vector<Rv64RegisterCache::SavedEntry> loop_flush_entries;

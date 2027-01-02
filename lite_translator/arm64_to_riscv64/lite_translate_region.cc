@@ -542,7 +542,95 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
       (loop_preload_gpr_mask != 0 && !steps.empty() &&
        PathKillsFlagsBeforeRead(start_pc, steps.back().pc, params.end_pc));
 
-  translator.StartRegion(start_pc, loop_preload_gpr_mask, loop_kills_flags_before_read);
+  // Collect strictly read-only loop-invariant vector and scalar FP registers so
+  // they are preloaded once before loop_header_label_ and stay clean across the
+  // back-edge (zero reloads per iteration, zero stores on exit).
+  uint32_t loop_preload_vreg_mask = 0;
+  uint32_t loop_preload_freg_s_mask = 0;
+  uint32_t loop_preload_freg_d_mask = 0;
+  if (loop_preload_gpr_mask != 0) {
+    uint32_t v_read = 0;
+    uint32_t v_written = 0;
+    uint32_t f_s_read = 0;
+    uint32_t f_d_read = 0;
+    uint32_t f_written = 0;
+    for (const auto& s : steps) {
+      uint32_t insn = s.insn;
+      uint32_t rd = insn & 31u;
+      uint32_t rn = (insn >> 5) & 31u;
+      uint32_t rm = (insn >> 16) & 31u;
+      uint32_t ra = (insn >> 10) & 31u;
+      // AdvSimd vector by indexed element (4f8090e0: fmul/fmla/fmls v.4s/2d):
+      if ((insn & 0xbf00'0400u) == 0x0f00'0000u && ((insn >> 30) & 1u) == 1u) {
+        v_read |= (1u << rn);
+        v_written |= (1u << rd);
+        f_written |= (1u << rd);
+        // `rm` is read as scalar lane; mark written in v_written so we don't preload it as vec.
+        v_written |= (1u << rm);
+      } else if ((insn & 0x9f20'0400u) == 0x0e20'0400u) {
+        // AdvSimd three same (e.g. fadd/fsub/fmul/add/sub v.4s/2d).
+        v_read |= (1u << rn) | (1u << rm);
+        v_written |= (1u << rd);
+        f_written |= (1u << rd);
+      } else if ((insn & 0x3e00'0000u) == 0x3c00'0000u) {
+        // SIMD/FP load/store (imm, unscaled, reg-offset).
+        uint32_t size = (insn >> 30) & 3u;
+        uint32_t opc = (insn >> 22) & 3u;
+        bool is_load = (opc == 1u) || (opc == 3u);
+        if (is_load) {
+          v_written |= (1u << rd);
+          f_written |= (1u << rd);
+        } else if (size == 0u && opc == 2u) {
+          v_read |= (1u << rd);
+        } else if (size == 2u && opc == 0u) {
+          f_s_read |= (1u << rd);
+        } else if (size == 3u && opc == 0u) {
+          f_d_read |= (1u << rd);
+        }
+      } else if ((insn & 0x5f20'fc00u) == 0x1e20'2000u) {
+        // FCMP / FCMPE: ftype=bits[23:22] (00=S, 01=D).
+        uint32_t ftype = (insn >> 22) & 3u;
+        bool with_zero = ((insn >> 3) & 1u) != 0;
+        if (ftype == 0u) {
+          f_s_read |= (1u << rn) | (with_zero ? 0u : (1u << rm));
+          v_written |= (1u << rn) | (with_zero ? 0u : (1u << rm));
+        } else if (ftype == 1u) {
+          f_d_read |= (1u << rn) | (with_zero ? 0u : (1u << rm));
+          v_written |= (1u << rn) | (with_zero ? 0u : (1u << rm));
+        }
+      } else if ((insn & 0x5f00'0000u) == 0x1e00'0000u) {
+        // Scalar FP data-proc (1/2/3 source).
+        uint32_t ftype = (insn >> 22) & 3u;
+        if (ftype == 0u) {
+          f_s_read |= (1u << rn) | (1u << rm);
+          f_written |= (1u << rd);
+          v_written |= (1u << rd) | (1u << rn) | (1u << rm);
+        } else if (ftype == 1u) {
+          f_d_read |= (1u << rn) | (1u << rm);
+          if ((insn & 0x1f00'0000u) == 0x1f00'0000u) {
+            f_d_read |= (1u << ra);
+            v_written |= (1u << ra);
+          }
+          f_written |= (1u << rd);
+          v_written |= (1u << rd) | (1u << rn) | (1u << rm);
+        }
+      }
+    }
+    uint32_t v_ro = v_read & ~v_written;
+    if (__builtin_popcount(v_ro) <= 8) {
+      loop_preload_vreg_mask = v_ro;
+    }
+    uint32_t fs_ro = f_s_read & ~f_written & ~f_d_read & ~loop_preload_vreg_mask;
+    uint32_t fd_ro = f_d_read & ~f_written & ~f_s_read & ~loop_preload_vreg_mask;
+    if (__builtin_popcount(fs_ro | fd_ro) <= 6) {
+      loop_preload_freg_s_mask = fs_ro;
+      loop_preload_freg_d_mask = fd_ro;
+    }
+  }
+
+  translator.StartRegion(start_pc, loop_preload_gpr_mask, loop_kills_flags_before_read,
+                         loop_preload_vreg_mask, loop_preload_freg_s_mask,
+                         loop_preload_freg_d_mask);
 
   GuestAddr max_pc_end = start_pc;
   GuestAddr next_exit_pc = start_pc;

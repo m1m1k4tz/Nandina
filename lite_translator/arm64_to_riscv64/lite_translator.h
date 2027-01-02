@@ -62,7 +62,10 @@ class LiteTranslator {
   // Region lifecycle.
   void StartRegion(GuestAddr start_pc,
                    uint32_t loop_preload_gpr_mask = 0,
-                   bool loop_kills_flags_before_read = false);
+                   bool loop_kills_flags_before_read = false,
+                   uint32_t loop_preload_vreg_mask = 0,
+                   uint32_t loop_preload_freg_s_mask = 0,
+                   uint32_t loop_preload_freg_d_mask = 0);
   void StartInstruction(GuestAddr pc,
                         bool flags_live,
                         bool merge_fallthrough = false,
@@ -449,6 +452,8 @@ class LiteTranslator {
   Asm::Label* loop_preload_label_ = nullptr;
   Asm::Label* loop_header_label_ = nullptr;
   std::vector<Rv64RegisterCache::SavedEntry> loop_entry_snapshot_;
+  std::vector<Rv64VectorCache::SavedVEntry> loop_vreg_snapshot_;
+  std::vector<Rv64FpRegCache::SavedFEntry> loop_freg_snapshot_;
   size_t estimated_epilogue_bytes_ = 256;
   std::vector<DeferredFallback> deferred_fallbacks_;
   std::vector<RecoveryStub> recovery_stubs_;

@@ -214,6 +214,48 @@ class Rv64VectorCache {
     dirty_mask_ = 0;
   }
 
+  bool MatchesLoopEntry(const std::vector<SavedVEntry>& loop_entry) const {
+    if (!enabled_ || loop_entry.empty()) {
+      return false;
+    }
+    for (const auto& e : loop_entry) {
+      int slot = FindSlot(e.guest_v);
+      if (slot < 0 || static_cast<uint8_t>(slot) != e.slot) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Flushes any dirty cached vector register NOT in `loop_entry`.
+  void FlushExtrasOutsideLoopEntry(const std::vector<SavedVEntry>& loop_entry) {
+    if (!enabled_ || dirty_mask_ == 0) {
+      return;
+    }
+    bool need_vtype = true;
+    for (size_t i = 0; i < kNumCacheVRegs; ++i) {
+      if (entries_[i].guest_v == kInvalidGuestV || !entries_[i].dirty) {
+        continue;
+      }
+      bool in_entry = false;
+      for (const auto& e : loop_entry) {
+        if (e.guest_v == entries_[i].guest_v) {
+          in_entry = true;
+          break;
+        }
+      }
+      if (!in_entry) {
+        if (need_vtype) {
+          EnsureVtype(2, Asm::Vsew::kE64);
+          need_vtype = false;
+        }
+        EmitVse(kCacheVRegs[i], entries_[i].guest_v, /*elem_size_log2=*/3);
+        entries_[i].dirty = false;
+        dirty_mask_ &= static_cast<uint16_t>(~(1u << i));
+      }
+    }
+  }
+
   void FlushAll() {
     FlushDirty();
     InvalidateAll();
