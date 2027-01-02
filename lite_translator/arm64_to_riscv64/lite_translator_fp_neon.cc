@@ -1109,8 +1109,22 @@ void LiteTranslator::EmitMaterializePendingFpCompare(const PendingFpCompare& cmp
     as_.FltS(lt, cmp.fn, fm);
     as_.FltS(gt, fm, cmp.fn);
   }
-  as_.Li(Rv64RegisterCache::kLazyFlagOpReg, static_cast<int64_t>(Rv64LazyFlagOp::kFpOrd));
-  lazy_flag_op_ = Rv64LazyFlagOp::kFpOrd;
+  // Handle unordered (NaN) accurately: eq == 0 && lt == 0 && gt == 0 -> kFlagsFpUnordered (0x0101).
+  auto* unordered = as_.MakeLabel();
+  auto* done = as_.MakeLabel();
+  as_.Or(gt, gt, eq);
+  as_.Or(gt, gt, lt);
+  as_.Beqz(gt, *unordered);
+  EmitMaterializeLazyFlagsForOp(Rv64LazyFlagOp::kFpOrd);
+  as_.Jal(as_.zero, *done);
+  as_.Bind(unordered);
+  as_.Li(gt, static_cast<int64_t>(kFlagsFpUnordered));
+  as_.Sh(gt,
+         {.base = Rv64RegisterCache::kStateReg,
+          .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.flags))});
+  as_.Mv(Rv64RegisterCache::kLazyFlagOpReg, as_.zero);
+  as_.Bind(done);
+  lazy_flag_op_ = Rv64LazyFlagOp::kNone;
 }
 
 void LiteTranslator::EmitBranchOnFpCompare(const PendingFpCompare& cmp,
@@ -1135,36 +1149,53 @@ void LiteTranslator::EmitBranchOnFpCompare(const PendingFpCompare& cmp,
     if (cmp.is_double) as_.FltD(scr, a, b);
     else as_.FltS(scr, a, b);
   };
+  auto emit_le = [&](Asm::FpRegister a, Asm::FpRegister b) {
+    if (cmp.is_double) as_.FleD(scr, a, b);
+    else as_.FleS(scr, a, b);
+  };
+  // Exact ARM64 FCMP NZCV semantics across {LT(1000), EQ(0110), GT(0010), UN(0011)}:
   switch (cond) {
-    case Condition::kEq:
+    case Condition::kEq:  // Z==1 -> EQ
       emit_eq(fn, fm);
       as_.Bnez(scr, target);
       return;
-    case Condition::kNe:
+    case Condition::kNe:  // Z==0 -> LT|GT|UN
       emit_eq(fn, fm);
       as_.Beqz(scr, target);
       return;
-    case Condition::kMi:
-    case Condition::kLt:
-    case Condition::kCc:
+    case Condition::kMi:  // N==1 -> LT
+    case Condition::kCc:  // C==0 -> LT
       emit_lt(fn, fm);
       as_.Bnez(scr, target);
       return;
-    case Condition::kPl:
-    case Condition::kGe:
-    case Condition::kCs:
+    case Condition::kPl:  // N==0 -> EQ|GT|UN
+    case Condition::kCs:  // C==1 -> EQ|GT|UN
       emit_lt(fn, fm);
       as_.Beqz(scr, target);
       return;
-    case Condition::kGt:
-    case Condition::kHi:
+    case Condition::kLt:  // N!=V -> LT|UN == !(fm <= fn)
+      emit_le(fm, fn);
+      as_.Beqz(scr, target);
+      return;
+    case Condition::kGe:  // N==V -> EQ|GT == (fm <= fn)
+      emit_le(fm, fn);
+      as_.Bnez(scr, target);
+      return;
+    case Condition::kGt:  // Z==0 && N==V -> GT == (fm < fn)
       emit_lt(fm, fn);
       as_.Bnez(scr, target);
       return;
-    case Condition::kLe:
-    case Condition::kLs:
+    case Condition::kLe:  // Z==1 || N!=V -> LT|EQ|UN == !(fm < fn)
       emit_lt(fm, fn);
       as_.Beqz(scr, target);
+      return;
+    case Condition::kHi:  // C==1 && Z==0 -> GT|UN == !(fn <= fm)
+      emit_le(fn, fm);
+      as_.Beqz(scr, target);
+      return;
+    case Condition::kLs:  // C==0 || Z==1 -> LT|EQ == (fn <= fm)
+      emit_le(fn, fm);
+      as_.Bnez(scr, target);
       return;
     case Condition::kVs:
     case Condition::kVc: {
@@ -1223,6 +1254,12 @@ void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
   // Fast fusion path: defer FCMP/FCMPE directly into the immediately following B.cond
   // (1 RV64 feq/flt + 1 beqz/bnez, exact for all IEEE-754 inputs including NaN!).
   if (use_fcache && !strict_nan && next_insn_is_bcond_) {
+    if (!fpcr_zero_verified_) {
+      auto* resume = as_.MakeLabel();
+      auto* slow = AddDeferredFallback(resume, /*exit_after_interpret=*/true);
+      EmitGuardDefaultFpcr(slow);
+      as_.Bind(resume);
+    }
     pending_fp_cmp_.valid = true;
     pending_fp_cmp_.is_double = is_double;
     pending_fp_cmp_.with_zero = args.with_zero;

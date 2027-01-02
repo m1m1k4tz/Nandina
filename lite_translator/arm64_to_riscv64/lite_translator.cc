@@ -153,6 +153,8 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
   loop_vreg_snapshot_.clear();
   loop_freg_snapshot_.clear();
   loop_vreg_dead_at_header_mask_ = loop_vreg_dead_at_header_mask;
+  non_zext_w32_mask_ = 0;
+  did_skip_zext32_ = false;
   estimated_epilogue_bytes_ = 256;
   deferred_fallbacks_.clear();
   recovery_stubs_.clear();
@@ -262,6 +264,7 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
   pc_ = pc;
   flags_live_ = flags_live;
   skip_zext32_ = skip_zext32;
+  did_skip_zext32_ = false;
   merge_fallthrough_ = merge_fallthrough;
   side_exit_flags_live_ = side_exit_flags_live;
   mem_ordering_ = mem_ordering;
@@ -274,14 +277,16 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
     std::memcpy(&insn, ToHostAddr<const void>(pc), sizeof(insn));
     uint8_t rd = static_cast<uint8_t>(insn & 31u);
     if (rd < 31u) {
-      // Logical (shifted reg), Add/Sub (shifted reg, S=0), EXTR.
-      if ((insn & 0x1f00'0000u) == 0x0a00'0000u ||  // Logical shifted reg
-          (insn & 0x3f00'0000u) == 0x0b00'0000u ||  // Add/Sub shifted reg (S=0)
-          (insn & 0x7fa0'0000u) == 0x1380'0000u) {  // EXTR
+      // Logical (shifted reg), Add/Sub (shifted reg, S=0, shift!=3), 32-bit EXTR (imms<32).
+      const bool is_logical = (insn & 0x1f00'0000u) == 0x0a00'0000u;
+      const bool is_addsub_shifted =
+          (insn & 0x3f20'0000u) == 0x0b00'0000u && ((insn >> 22) & 3u) != 3u;
+      const bool is_extr32 =
+          (insn & 0x7fa0'0000u) == 0x1380'0000u && ((insn >> 10) & 63u) < 32u;
+      if (is_logical || is_addsub_shifted || is_extr32) {
         hint_dst_reg_ = rd;
         // Strictly flag-free subset (exclude ANDS/BICS where opc == 3).
-        flag_free_alu = !((insn & 0x1f00'0000u) == 0x0a00'0000u &&
-                          ((insn >> 29) & 3u) == 3u);
+        flag_free_alu = !(is_logical && ((insn >> 29) & 3u) == 3u);
       }
     }
     if ((insn & 0x5f20'fc00u) == 0x1e20'2000u && pc + 8 <= params_.end_pc &&
@@ -325,6 +330,19 @@ bool LiteTranslator::ShouldStopRegion(uint32_t insn_count) const {
 }
 
 void LiteTranslator::FinishRegion(GuestAddr next_pc) {
+  if (!is_region_end_reached_ && non_zext_w32_mask_ != 0) {
+    // Safety net: if ShouldStopRegion() ended the region early before a
+    // subsequent overwrite killed upper 32 bits, zero-extend any pending W32 regs.
+    uint32_t mask = non_zext_w32_mask_;
+    non_zext_w32_mask_ = 0;
+    for (uint8_t g = 0; g < 31; ++g) {
+      if ((mask & (1u << g)) != 0) {
+        Register r = reg_cache_.GetForRead(g);
+        EmitZext32(r, r);
+        reg_cache_.SetGuestReg(g, r);
+      }
+    }
+  }
   if (pending_fp_cmp_.valid) {
     if (!is_region_end_reached_ && flags_live_) {
       EmitMaterializePendingFpCompare(pending_fp_cmp_);
@@ -759,7 +777,6 @@ void LiteTranslator::EmitDeferredStubs() {
     reg_cache_.ResetTemps();
     if (se.has_pending_fp_cmp && se.flags_live) {
       EmitMaterializePendingFpCompare(se.pending_fp_cmp);
-      EmitMaterializeLazyFlagsForOp(Rv64LazyFlagOp::kFpOrd);
     } else if (se.has_pending_cmp && se.flags_live) {
       EmitMaterializePendingCompare(se.pending_cmp);
       Rv64LazyFlagOp cmp_op =
@@ -955,6 +972,13 @@ LiteTranslator::Register LiteTranslator::GetReg(uint8_t reg) {
 }
 
 void LiteTranslator::SetReg(uint8_t reg, Register val) {
+  if (reg < 31u) {
+    if (did_skip_zext32_) {
+      non_zext_w32_mask_ |= (1u << reg);
+    } else {
+      non_zext_w32_mask_ &= ~(1u << reg);
+    }
+  }
   reg_cache_.SetGuestReg(reg, val);
 }
 
@@ -1194,9 +1218,9 @@ bool LiteTranslator::TryEmitIfElseDiamond(Condition cond,
   add_reg(else_alu.rn);
   add_reg(else_alu.rm);
 
-  // If flags must survive past the diamond, materialize any pending compare
-  // first so both arms preserve live lazy NZCV state untouched.
-  if (fused_cmp->valid && flags_live_) {
+  // If flags must survive past the diamond (or compare is CMN rather than CMP),
+  // materialize any pending compare first so both arms preserve live lazy NZCV.
+  if (fused_cmp->valid && (flags_live_ || !fused_cmp->is_sub)) {
     EmitMaterializePendingCompare(*fused_cmp);
     fused_cmp->valid = false;
   } else if (fused_cmp->valid) {

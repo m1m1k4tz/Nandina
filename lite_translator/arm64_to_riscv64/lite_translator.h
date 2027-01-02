@@ -470,6 +470,8 @@ class LiteTranslator {
   uint8_t hint_dst_reg_ = 31;
   bool flags_live_ = true;
   bool skip_zext32_ = false;
+  bool did_skip_zext32_ = false;
+  uint32_t non_zext_w32_mask_ = 0;
   bool next_insn_is_bcond_ = false;
   bool merge_fallthrough_ = false;
   bool side_exit_flags_live_ = true;

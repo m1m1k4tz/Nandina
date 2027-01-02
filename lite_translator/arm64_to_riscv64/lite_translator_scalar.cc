@@ -1254,10 +1254,11 @@ void LiteTranslator::CompareImm(bool is_64bit, Register src, uint32_t imm) {
   uint32_t real_imm = is_sub ? imm : (0u - imm);
 
   if (is_sub && params_.enable_reg_mapping && !reg_cache_.IsTemp(src) &&
-      (((pc_ + 4) & 0xfffu) != 0)) {
+      pc_ + 8 <= params_.end_pc && (((pc_ + 4) & 0xfffu) != 0)) {
     uint32_t next_insn = 0;
     std::memcpy(&next_insn, ToHostAddr<const void>(pc_ + 4), sizeof(next_insn));
     if ((next_insn & 0xff00'0010u) == 0x5400'0000u) {
+      DiscardLazyFlags();
       pending_cmp_ = PendingCompare{
           .valid = true,
           .is_64bit = is_64bit,
@@ -1292,10 +1293,11 @@ void LiteTranslator::CompareReg(bool is_64bit, Register src1, Register src2) {
     return;
   }
   if (params_.enable_reg_mapping && !reg_cache_.IsTemp(src1) && !reg_cache_.IsTemp(src2) &&
-      (((pc_ + 4) & 0xfffu) != 0)) {
+      pc_ + 8 <= params_.end_pc && (((pc_ + 4) & 0xfffu) != 0)) {
     uint32_t next_insn = 0;
     std::memcpy(&next_insn, ToHostAddr<const void>(pc_ + 4), sizeof(next_insn));
     if ((next_insn & 0xff00'0010u) == 0x5400'0000u) {
+      DiscardLazyFlags();
       pending_cmp_ = PendingCompare{
           .valid = true,
           .is_64bit = is_64bit,
@@ -1479,7 +1481,8 @@ LiteTranslator::Register LiteTranslator::LogicalShiftedReg(LogicalShiftedRegOpco
 
   if (!is_64bit) {
     if (skip_zext32_) {
-      // Backward W32-only liveness proves the next consumer ignores bits [63:32].
+      // Backward W32-dead-hi liveness proves upper 32 bits are overwritten before exit/64-bit read.
+      did_skip_zext32_ = true;
       reg_cache_.ClearHostRegZext32(res);
     } else if (both_zext) {
       reg_cache_.MarkHostRegZext32(res);
@@ -1577,6 +1580,7 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
       } else {
         as_.Subw(res, src1, rhs);
         if (skip_zext32_) {
+          did_skip_zext32_ = true;
           reg_cache_.ClearHostRegZext32(res);
         } else {
           EmitZext32(res, res);
@@ -1588,6 +1592,7 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
       } else {
         as_.Addw(res, src1, rhs);
         if (skip_zext32_) {
+          did_skip_zext32_ = true;
           reg_cache_.ClearHostRegZext32(res);
         } else {
           EmitZext32(res, res);
@@ -1650,22 +1655,14 @@ LiteTranslator::Register LiteTranslator::AddSubExtendedReg(bool is_sub,
         as_.Sub(res, src1, rhs);
       } else {
         as_.Subw(res, src1, rhs);
-        if (skip_zext32_) {
-          reg_cache_.ClearHostRegZext32(res);
-        } else {
-          EmitZext32(res, res);
-        }
+        EmitZext32(res, res);
       }
     } else {
       if (is_64bit) {
         as_.Add(res, src1, rhs);
       } else {
         as_.Addw(res, src1, rhs);
-        if (skip_zext32_) {
-          reg_cache_.ClearHostRegZext32(res);
-        } else {
-          EmitZext32(res, res);
-        }
+        EmitZext32(res, res);
       }
     }
     return res;
@@ -1939,6 +1936,7 @@ LiteTranslator::Register LiteTranslator::Extr(Register src_n,
     } else {
       as_.Roriw(dst, src_m, lsb);
       if (skip_zext32_) {
+        did_skip_zext32_ = true;
         reg_cache_.ClearHostRegZext32(dst);
       } else {
         EmitZext32(dst, dst);
@@ -1952,20 +1950,6 @@ LiteTranslator::Register LiteTranslator::Extr(Register src_n,
       as_.Mv(dst, src_m);
     } else {
       EmitZext32(dst, src_m);
-    }
-    return dst;
-  }
-  if (src_n == src_m) {
-    // ROR #lsb using Zbb!
-    if (is_64bit) {
-      as_.Rori(dst, src_m, lsb);
-    } else {
-      as_.Roriw(dst, src_m, lsb);
-      if (skip_zext32_) {
-        reg_cache_.ClearHostRegZext32(dst);
-      } else {
-        EmitZext32(dst, dst);
-      }
     }
     return dst;
   }

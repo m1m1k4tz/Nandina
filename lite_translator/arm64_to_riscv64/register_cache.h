@@ -427,11 +427,11 @@ class Rv64RegisterCache {
     // limit (e.g. ChaCha20's 16 live words + counter), switch to MRU-minus-4.
     ++eviction_count_;
     size_t victim = 0;
-    if (eviction_count_ >= 8 && clock_ > 4) {
+    if (eviction_count_ >= 8 && clock_ > 6) {
       uint32_t max_safe_use = 0;
       bool found = false;
       for (size_t i = 0; i < limit; ++i) {
-        if (entries_[i].last_use + 4 <= clock_) {
+        if (entries_[i].last_use + 6 <= clock_) {
           if (!found || entries_[i].last_use > max_safe_use) {
             max_safe_use = entries_[i].last_use;
             victim = i;

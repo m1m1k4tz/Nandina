@@ -458,14 +458,16 @@ std::vector<TraceStep> DiscoverTraceAndFlagLiveness(GuestAddr start_pc,
     }
   }
 
-  // Backward W32-only liveness pass: when a 32-bit ADD/SUB/ROR/AND/ORR/EOR
-  // feeds only 32-bit operations that ignore bits [63:32] (e.g. ChaCha20),
-  // skip the trailing `add.uw` zero-extension.
-  uint32_t w32_only_mask = 0;
+  // Backward W32 dead-upper-32-bits liveness pass: bit r in `w32_dead_hi_mask`
+  // is 1 iff register r's upper 32 bits [63:32] are guaranteed NEVER observed
+  // before r is unconditionally overwritten (within the same trace, prior to any
+  // branch/exit/64-bit-read). Only then can a 32-bit ADD/SUB/ROR/AND/ORR/EOR
+  // skip the trailing `add.uw` zero-extension safely.
+  uint32_t w32_dead_hi_mask = 0;
   for (size_t i = steps.size(); i-- > 0;) {
     TraceStep& step = steps[i];
     if (step.merge_fallthrough || step.merged_uncond_branch || IsTerminator(step.behavior)) {
-      w32_only_mask = 0;
+      w32_dead_hi_mask = 0;
       continue;
     }
     uint32_t insn = step.insn;
@@ -474,29 +476,26 @@ std::vector<TraceStep> DiscoverTraceAndFlagLiveness(GuestAddr start_pc,
     uint32_t rm = (insn >> 16) & 31u;
     // 32-bit ADD/SUB (shifted reg, S=0, shift=0): 0b00001011 000 rm 000000 rn rd (bit 30 = op)
     if ((insn & 0xbf20'fc00u) == 0x0b00'0000u && rd < 31u) {
-      step.skip_zext32 = ((w32_only_mask & (1u << rd)) != 0);
-      w32_only_mask &= ~(1u << rd);
-      if (rn < 31u) w32_only_mask |= (1u << rn);
-      if (rm < 31u) w32_only_mask |= (1u << rm);
+      step.skip_zext32 = ((w32_dead_hi_mask & (1u << rd)) != 0);
+      // This instruction unconditionally overwrites rd and only reads rn/rm[31:0]:
+      // old rd[63:32] is dead before this insn, and rn/rm keep their existing dead-hi status.
+      w32_dead_hi_mask |= (1u << rd);
       continue;
     }
     // 32-bit Logical (shifted reg, opc!=3, N=0, shift=0):
     if ((insn & 0x9fe0'fc00u) == 0x0a00'0000u && ((insn >> 29) & 3u) != 3u && rd < 31u) {
-      step.skip_zext32 = ((w32_only_mask & (1u << rd)) != 0);
-      w32_only_mask &= ~(1u << rd);
-      if (rn < 31u) w32_only_mask |= (1u << rn);
-      if (rm < 31u) w32_only_mask |= (1u << rm);
+      step.skip_zext32 = ((w32_dead_hi_mask & (1u << rd)) != 0);
+      w32_dead_hi_mask |= (1u << rd);
       continue;
     }
-    // 32-bit ROR (EXTR sf=0, Rn == Rm, imm6 != 0):
-    if ((insn & 0xffc0'0000u) == 0x1380'0000u && rn == rm && ((insn >> 10) & 63u) != 0 &&
-        rd < 31u) {
-      step.skip_zext32 = ((w32_only_mask & (1u << rd)) != 0);
-      w32_only_mask &= ~(1u << rd);
-      if (rm < 31u) w32_only_mask |= (1u << rm);
+    // 32-bit ROR (EXTR sf=0, Rn == Rm, 0 < imm6 < 32):
+    uint32_t lsb = (insn >> 10) & 63u;
+    if ((insn & 0xffc0'0000u) == 0x1380'0000u && rn == rm && lsb != 0 && lsb < 32u && rd < 31u) {
+      step.skip_zext32 = ((w32_dead_hi_mask & (1u << rd)) != 0);
+      w32_dead_hi_mask |= (1u << rd);
       continue;
     }
-    w32_only_mask = 0;
+    w32_dead_hi_mask = 0;
   }
   return steps;
 }
@@ -587,6 +586,8 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
   // Collect strictly read-only loop-invariant vector and scalar FP registers so
   // they are preloaded once before loop_header_label_ and stay clean across the
   // back-edge (zero reloads per iteration, zero stores on exit).
+  // Soundness rule: ANY unrecognized SIMD/FP instruction aborts preloading so we
+  // can never misclassify a modified register as read-only or dead-at-header.
   uint32_t loop_preload_vreg_mask = 0;
   uint32_t loop_preload_freg_s_mask = 0;
   uint32_t loop_preload_freg_d_mask = 0;
@@ -598,44 +599,56 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
     uint32_t f_s_read = 0;
     uint32_t f_d_read = 0;
     uint32_t f_written = 0;
+    bool simd_scan_ok = true;
+    bool seen_side_exit = false;
     for (const auto& s : steps) {
+      if (s.merge_fallthrough) {
+        seen_side_exit = true;
+      }
       uint32_t insn = s.insn;
+      uint32_t op0 = (insn >> 25) & 0xfu;
+      const bool is_simd_or_fp = ((op0 & 0x7u) == 0x7u) ||
+                                 (((op0 & 0x5u) == 0x4u) && (((insn >> 26) & 1u) == 1u));
+      if (!is_simd_or_fp) {
+        continue;
+      }
       uint32_t rd = insn & 31u;
       uint32_t rn = (insn >> 5) & 31u;
       uint32_t rm = (insn >> 16) & 31u;
       uint32_t ra = (insn >> 10) & 31u;
-      // AdvSimd vector by indexed element (4f8090e0: fmul/fmla/fmls v.4s/2d):
+      // 1. AdvSimd vector by indexed element (Q=1: fmul/fmla/fmls v.4s/2d):
       if ((insn & 0xbf00'0400u) == 0x0f00'0000u && ((insn >> 30) & 1u) == 1u) {
-        v_read |= (1u << rn);
+        v_read |= (1u << rn) | (1u << rd);  // conservative rd read covers fmla/fmls
+        v_written |= (1u << rd) | (1u << rm);
+        f_written |= (1u << rd) | (1u << rm);
+      // 2. AdvSimd three same (Q=1):
+      } else if ((insn & 0xdf20'0400u) == 0x4e20'0400u) {
+        v_read |= (1u << rn) | (1u << rm) | (1u << rd);  // conservative rd read covers fmla/mla/bsl
         v_written |= (1u << rd);
         f_written |= (1u << rd);
-        // `rm` is read as scalar lane; mark written in v_written so we don't preload it as vec.
-        v_written |= (1u << rm);
-      } else if ((insn & 0x9f20'0400u) == 0x0e20'0400u) {
-        // AdvSimd three same (e.g. fadd/fsub/fmul/add/sub v.4s/2d).
-        v_read |= (1u << rn) | (1u << rm);
-        v_written |= (1u << rd);
-        f_written |= (1u << rd);
+      // 3. SIMD/FP single-register load/store (imm, unscaled, pre/post, reg-offset; excludes LDP/STP):
       } else if ((insn & 0x3e00'0000u) == 0x3c00'0000u) {
-        // SIMD/FP load/store (imm, unscaled, reg-offset).
         uint32_t size = (insn >> 30) & 3u;
         uint32_t opc = (insn >> 22) & 3u;
         bool is_load = (opc == 1u) || (opc == 3u);
         if (is_load) {
-          if ((v_read & (1u << rd)) == 0) {
+          if (!seen_side_exit && ((v_read | f_s_read | f_d_read) & (1u << rd)) == 0) {
             v_dead_before_read |= (1u << rd);
           }
           v_written |= (1u << rd);
           f_written |= (1u << rd);
-        } else if (size == 0u && opc == 2u) {
+        } else {
           v_read |= (1u << rd);
-        } else if (size == 2u && opc == 0u) {
-          f_s_read |= (1u << rd);
-        } else if (size == 3u && opc == 0u) {
-          f_d_read |= (1u << rd);
+          if (size == 2u && opc == 0u) {
+            f_s_read |= (1u << rd);
+          } else if (size == 3u && opc == 0u) {
+            f_d_read |= (1u << rd);
+          } else {
+            f_written |= (1u << rd);
+          }
         }
+      // 4. FCMP / FCMPE (ftype = 00 S or 01 D):
       } else if ((insn & 0x5f20'fc00u) == 0x1e20'2000u) {
-        // FCMP / FCMPE: ftype=bits[23:22] (00=S, 01=D).
         uint32_t ftype = (insn >> 22) & 3u;
         bool with_zero = ((insn >> 3) & 1u) != 0;
         if (ftype == 0u) {
@@ -644,35 +657,45 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
         } else if (ftype == 1u) {
           f_d_read |= (1u << rn) | (with_zero ? 0u : (1u << rm));
           v_written |= (1u << rn) | (with_zero ? 0u : (1u << rm));
+        } else {
+          simd_scan_ok = false;
+          break;
         }
-      } else if ((insn & 0x5f00'0000u) == 0x1e00'0000u) {
-        // Scalar FP data-proc (1/2/3 source).
+      // 5. Scalar FP 2-source (0x1e20'0800) or 3-source FMA (0x1f00'0000), S/D only:
+      } else if ((insn & 0x5f20'0c00u) == 0x1e20'0800u ||
+                 (insn & 0x5f00'0000u) == 0x1f00'0000u) {
         uint32_t ftype = (insn >> 22) & 3u;
+        const bool is_fma = (insn & 0x1f00'0000u) == 0x1f00'0000u;
         if (ftype == 0u) {
-          f_s_read |= (1u << rn) | (1u << rm);
+          f_s_read |= (1u << rn) | (1u << rm) | (is_fma ? (1u << ra) : 0u);
           f_written |= (1u << rd);
-          v_written |= (1u << rd) | (1u << rn) | (1u << rm);
+          v_written |= (1u << rd) | (1u << rn) | (1u << rm) | (is_fma ? (1u << ra) : 0u);
         } else if (ftype == 1u) {
-          f_d_read |= (1u << rn) | (1u << rm);
-          if ((insn & 0x1f00'0000u) == 0x1f00'0000u) {
-            f_d_read |= (1u << ra);
-            v_written |= (1u << ra);
-          }
+          f_d_read |= (1u << rn) | (1u << rm) | (is_fma ? (1u << ra) : 0u);
           f_written |= (1u << rd);
-          v_written |= (1u << rd) | (1u << rn) | (1u << rm);
+          v_written |= (1u << rd) | (1u << rn) | (1u << rm) | (is_fma ? (1u << ra) : 0u);
+        } else {
+          simd_scan_ok = false;
+          break;
         }
+      } else {
+        // Unrecognized SIMD/FP instruction: bail out conservatively.
+        simd_scan_ok = false;
+        break;
       }
     }
-    uint32_t v_ro = v_read & ~v_written;
-    if (__builtin_popcount(v_ro) <= 8) {
-      loop_preload_vreg_mask = v_ro;
-      loop_vreg_dead_at_header_mask = v_dead_before_read & ~v_ro;
-    }
-    uint32_t fs_ro = f_s_read & ~f_written & ~f_d_read & ~loop_preload_vreg_mask;
-    uint32_t fd_ro = f_d_read & ~f_written & ~f_s_read & ~loop_preload_vreg_mask;
-    if (__builtin_popcount(fs_ro | fd_ro) <= 6) {
-      loop_preload_freg_s_mask = fs_ro;
-      loop_preload_freg_d_mask = fd_ro;
+    if (simd_scan_ok) {
+      uint32_t v_ro = v_read & ~v_written;
+      if (__builtin_popcount(v_ro) <= 8) {
+        loop_preload_vreg_mask = v_ro;
+        loop_vreg_dead_at_header_mask = v_dead_before_read & ~v_ro;
+      }
+      uint32_t fs_ro = f_s_read & ~f_written & ~f_d_read & ~loop_preload_vreg_mask;
+      uint32_t fd_ro = f_d_read & ~f_written & ~f_s_read & ~loop_preload_vreg_mask;
+      if (__builtin_popcount(fs_ro | fd_ro) <= 6) {
+        loop_preload_freg_s_mask = fs_ro;
+        loop_preload_freg_d_mask = fd_ro;
+      }
     }
   }
 

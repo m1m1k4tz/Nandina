@@ -1571,6 +1571,133 @@ TEST(LiteTranslatorRv64LockstepTest, IndirectPicDenseJumpTableBr) {
   munmap(page, 4096);
 }
 
+TEST(LiteTranslatorRv64LockstepTest, W32DeadHiLivenessPreservesZeroExtensionAtExit) {
+  // Regression test: `add w1, w2, w3; add w4, w1, w5` reads w1 in 32-bit mode
+  // without overwriting w1 before exit. x1 MUST be zero-extended (x1[63:32] == 0),
+  // never sign-extended to 0xffffffff_8xxxxxxx.
+  alignas(4096) const std::array<uint32_t, 3> code = {
+      0x0b03'0041u,  // add w1, w2, w3 (bit 31 set -> negative as int32_t!)
+      0x0b05'0024u,  // add w4, w1, w5 (reads w1, does NOT overwrite w1)
+      kArm64Ret,     // ret
+  };
+  ThreadState init{};
+  PopulateInitialState(&init, 0x314159ULL);
+  init.cpu.x[2] = 0x8000'0000ULL;
+  init.cpu.x[3] = 0x1234'5678ULL;
+  init.cpu.x[5] = 0x0000'0001ULL;
+  init.cpu.x[1] = 0xdead'beef'0000'0000ULL;
+  init.cpu.x[30] = 0x1000u;
+
+  RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
+
+  // Also execute directly from page-aligned `code` to assert exact zero-extended x[1].
+  MachineCode mc;
+  LiteTranslateParams params;
+  params.allow_dispatch = false;
+  params.enable_reg_mapping = true;
+  auto [ok, stop_pc] = TryLiteTranslateRegion(ToGuestAddr(code.data()), &mc, params);
+  ASSERT_TRUE(ok);
+  ASSERT_GT(stop_pc, ToGuestAddr(code.data()));
+  HostCode host_code = AsHostCode(GetDefaultCodePoolInstance()->Add(&mc));
+  ASSERT_NE(host_code, nullptr);
+  ThreadState jit_state{};
+  jit_state.cpu = init.cpu;
+  jit_state.tls = init.tls;
+  jit_state.cpu.insn_addr = ToGuestAddr(code.data());
+  berberis_RunGeneratedCode(&jit_state, host_code);
+  EXPECT_EQ(jit_state.cpu.x[1], 0x0000'0000'9234'5678ULL);
+  EXPECT_EQ(jit_state.cpu.x[4], 0x0000'0000'9234'5679ULL);
+}
+
+TEST(LiteTranslatorRv64LockstepTest, FcmpNanSideExitAndAllCondsLockstep) {
+  // Regression test:
+  // 1. FCMP D0, D1 + B.cond across ALL 14 condition codes for ordered & NaN inputs,
+  //    verifying both branch direction (LT/GE/HI/LS on NaN!) and cold side-exit
+  //    materialization of kFlagsFpUnordered (0x0101, C=1, V=1).
+  // 2. Non-default FPCR (FZ=1) flushing subnormals to 0.0 during FCMP + B.EQ.
+  const double kNan = std::nan("1");
+  const std::array<std::pair<double, double>, 5> kPairs = {{
+      {kNan, 1.0},
+      {1.0, kNan},
+      {1.0, 2.0},
+      {2.0, 1.0},
+      {1.0, 1.0},
+  }};
+  for (uint8_t cond = 0; cond < 14; ++cond) {
+    alignas(4096) const std::array<uint32_t, 5> code = {
+        0x1e61'2000u,                               // 0: fcmp d0, d1
+        EncBranchCond(cond, 3),                     // 1: b.<cond> -> idx 4
+        EncAddSubImm(true, false, false, 1, 0, 0),  // 2: add x0, x0, #1 (fallthrough)
+        kArm64Ret,                                  // 3: ret
+        kArm64Ret,                                  // 4: ret (taken side-exit)
+    };
+    for (const auto& [a, b] : kPairs) {
+      ThreadState init{};
+      PopulateInitialState(&init, 0x55aaULL ^ (uint64_t{cond} << 8));
+      std::memcpy(&init.cpu.v[0], &a, sizeof(a));
+      std::memcpy(&init.cpu.v[1], &b, sizeof(b));
+      init.cpu.x[30] = 0x2000u;
+
+      LockstepOptions opts;
+      opts.check_fpsr = false;
+      RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init, nullptr, nullptr,
+                       opts);
+    }
+  }
+
+  // Verify non-default FPCR (FZ=1, bit 24) is NOT bypassed by PendingFpCompare fusion.
+  alignas(4096) const std::array<uint32_t, 5> fz_code = {
+      0x1e61'2000u,                               // 0: fcmp d0, d1
+      EncBranchCond(0 /*EQ*/, 3),                 // 1: b.eq -> idx 4
+      EncAddSubImm(true, false, false, 1, 0, 0),  // 2: add x0, x0, #1
+      kArm64Ret,                                  // 3: ret
+      kArm64Ret,                                  // 4: ret
+  };
+  ThreadState fz_init{};
+  PopulateInitialState(&fz_init, 0x9999ULL);
+  uint64_t subnormal_bits = 0x0000'0000'0000'0001ULL;
+  uint64_t zero_bits = 0ULL;
+  std::memcpy(&fz_init.cpu.v[0], &subnormal_bits, sizeof(subnormal_bits));
+  std::memcpy(&fz_init.cpu.v[1], &zero_bits, sizeof(zero_bits));
+  fz_init.cpu.cached_fpcr = 1u << 24;  // FPCR.FZ = 1
+  fz_init.cpu.x[30] = 0x2100u;
+  LockstepOptions fz_opts;
+  fz_opts.check_fpsr = false;
+  RunLockstepBlock(std::vector<uint32_t>(fz_code.begin(), fz_code.end()), fz_init, nullptr, nullptr,
+                   fz_opts);
+}
+
+TEST(LiteTranslatorRv64LockstepTest, IfElseDiamondAndFlagIdleS9S10BorrowLockstep) {
+  // Exercises: (a) 16-register flag-free ALU chain borrowing s9/s10,
+  // (b) ADDS followed immediately by CMP + B.HI (verifying DiscardLazyFlags),
+  // and (c) short 1-insn forward B.HI if-else diamond on both taken and not-taken paths.
+  alignas(4096) const std::array<uint32_t, 12> code = {
+      0x0b01'0000u,                // 0: add w0, w0, w1
+      0x4a00'0042u,                // 1: eor w2, w2, w0
+      0x1382'4042u,                // 2: ror w2, w2, #16
+      0x0b02'0063u,                // 3: add w3, w3, w2
+      0xab04'0065u,                // 4: adds x5, x3, x4 (sets lazy flags)
+      0x6b06'00bfu,                // 5: cmp w5, w6      (must discard stale ADDS lazy flags!)
+      EncBranchCond(8 /*HI*/, 4),  // 6: b.hi -> idx 10 (diamond taken arm)
+      0xaa00'03e7u,                // 7: mov x7, x0     (diamond else arm)
+      0x8b07'0108u,                // 8: add x8, x8, x7 (merge point)
+      kArm64Ret,                   // 9: ret
+      0x9100'0407u,                // 10: add x7, x0, #1 (taken arm)
+      EncBranch(false, -3),        // 11: b -> idx 8    (merge point)
+  };
+  for (int trial = 0; trial < 2; ++trial) {
+    ThreadState init{};
+    PopulateInitialState(&init, 0x7777ULL + static_cast<uint64_t>(trial));
+    for (int r = 0; r < 18; ++r) {
+      init.cpu.x[r] = 0x100u + static_cast<uint64_t>(r) * 17u;
+    }
+    init.cpu.x[6] = (trial == 0) ? 10u : 0xffff'ffffULL;  // trial 0: HI taken; trial 1: else
+    init.cpu.x[30] = 0x3000u;
+
+    RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
+  }
+}
+
 #endif  // defined(__riscv) && (__riscv_xlen == 64)
 
 }  // namespace
