@@ -702,40 +702,54 @@ void LiteTranslator::FpDataProc1(const Decoder::FpDataProc1Args& args) {
     const bool dst_is_double = (args.opcode == static_cast<uint8_t>(Op::kFsqrt))
                                    ? is_double
                                    : !is_double;
+    const bool strict_nan = StrictFpNanGuardsEnabled();
+    const bool direct_fd = use_fcache && (!strict_nan || args.rd != args.rn);
     Asm::FpRegister fn = kFpTmp0;
     Asm::FpRegister fd = kFpTmp1;
     if (use_fcache) {
       fn = freg_cache_.GetForRead(args.rn, is_double, args.rd);
-      fd = (args.rd != args.rn)
-               ? freg_cache_.ReserveForWrite(args.rd, dst_is_double, args.rn)
+      fd = direct_fd
+               ? ((args.rd == args.rn)
+                      ? fn
+                      : freg_cache_.ReserveForWrite(args.rd, dst_is_double, args.rn))
                : kFpTmp1;
     }
-    auto* resume = as_.MakeLabel();
-    auto* slow = AddDeferredFallback(resume);
-    EmitGuardDefaultFpcr(slow);
+    Asm::Label* resume = nullptr;
+    Asm::Label* slow = nullptr;
+    if (strict_nan || !fpcr_zero_verified_) {
+      resume = as_.MakeLabel();
+      slow = AddDeferredFallback(resume);
+      EmitGuardDefaultFpcr(slow);
+    }
 
     if (is_double) {
       if (!use_fcache) {
         as_.Fld(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
       }
-      as_.FeqD(Rv64RegisterCache::kScratchReg, fn, fn);
-      as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+      if (strict_nan) {
+        as_.FeqD(Rv64RegisterCache::kScratchReg, fn, fn);
+        as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+      }
     } else {
       if (!use_fcache) {
         as_.Flw(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
       }
-      as_.FeqS(Rv64RegisterCache::kScratchReg, fn, fn);
-      as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+      if (strict_nan) {
+        as_.FeqS(Rv64RegisterCache::kScratchReg, fn, fn);
+        as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+      }
     }
 
     if (args.opcode == static_cast<uint8_t>(Op::kFsqrt)) {
       if (is_double) {
         as_.FsqrtD(fd, fn, Asm::Rounding::kRne);
-        // Guard negative non-zero input -> NaN so interpreter updates FPSR.IOC accurately.
-        as_.FeqD(Rv64RegisterCache::kScratchReg, fd, fd);
-        as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+        if (strict_nan) {
+          // Guard negative non-zero input -> NaN so interpreter updates FPSR.IOC accurately.
+          as_.FeqD(Rv64RegisterCache::kScratchReg, fd, fd);
+          as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+        }
         if (use_fcache) {
-          if (args.rd == args.rn) {
+          if (!direct_fd) {
             auto dst = freg_cache_.AcquireForWrite(args.rd, true);
             as_.FmvD(dst, fd);
           } else {
@@ -746,10 +760,12 @@ void LiteTranslator::FpDataProc1(const Decoder::FpDataProc1Args& args) {
         }
       } else {
         as_.FsqrtS(fd, fn, Asm::Rounding::kRne);
-        as_.FeqS(Rv64RegisterCache::kScratchReg, fd, fd);
-        as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+        if (strict_nan) {
+          as_.FeqS(Rv64RegisterCache::kScratchReg, fd, fd);
+          as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
+        }
         if (use_fcache) {
-          if (args.rd == args.rn) {
+          if (!direct_fd) {
             auto dst = freg_cache_.AcquireForWrite(args.rd, false);
             as_.FmvS(dst, fd);
           } else {
@@ -764,11 +780,14 @@ void LiteTranslator::FpDataProc1(const Decoder::FpDataProc1Args& args) {
       if (is_double) {
         as_.FcvtSD(fd, fn, Asm::Rounding::kRne);
         if (use_fcache) {
-          if (args.rd == args.rn) {
+          if (!direct_fd) {
             auto dst = freg_cache_.AcquireForWrite(args.rd, false);
             as_.FmvS(dst, fd);
           } else {
-            freg_cache_.MarkDirty(args.rd);
+            freg_cache_.AcquireForWrite(args.rd, false);
+            if (args.rd == args.rn) {
+              // Result already in `fn`; nothing to move.
+            }
           }
         } else {
           EmitStoreScalarF32(&as_, args.rd, kFpTmp1);
@@ -776,18 +795,20 @@ void LiteTranslator::FpDataProc1(const Decoder::FpDataProc1Args& args) {
       } else {
         as_.FcvtDS(fd, fn, Asm::Rounding::kRne);
         if (use_fcache) {
-          if (args.rd == args.rn) {
+          if (!direct_fd) {
             auto dst = freg_cache_.AcquireForWrite(args.rd, true);
             as_.FmvD(dst, fd);
           } else {
-            freg_cache_.MarkDirty(args.rd);
+            freg_cache_.AcquireForWrite(args.rd, true);
           }
         } else {
           EmitStoreScalarF64(&as_, args.rd, kFpTmp1);
         }
       }
     }
-    as_.Bind(resume);
+    if (resume != nullptr) {
+      as_.Bind(resume);
+    }
     return;
   }
 
