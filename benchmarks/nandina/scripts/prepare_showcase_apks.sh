@@ -20,6 +20,7 @@ KEY_ALIAS="androiddebugkey"
 REMOTE_PSP_DIR="/sdcard/Download/psp_test"
 
 DO_INSTALL=0
+DOWNLOAD_ONLY=0
 TARGET_SERIAL="${ANDROID_SERIAL:-}"
 
 # Package metadata (parallel indexed arrays for macOS bash 3.2 compatibility)
@@ -52,10 +53,12 @@ and PPSSPP, strips non-arm64-v8a native libraries, re-aligns and re-signs them,
 and downloads an open-source PSP VFPU test binary into ./artifacts/.
 
 Options:
-  --install    Verify active ADB target, install APKs with --abi arm64-v8a,
-               check primaryCpuAbi, push PSP test binary, and grant PPSSPP
-               storage permissions.
-  -h, --help   Show this help message and exit.
+  --download-only  Download official release APKs and PSP test binary only
+                   (skips zipalign/apksigner repackaging and ADB install).
+  --install        Verify active ADB target, install APKs with --abi arm64-v8a,
+                   check primaryCpuAbi, push PSP test binary, and grant PPSSPP
+                   storage permissions.
+  -h, --help       Show this help message and exit.
 
 Environment overrides:
   ANDROID_HOME / ANDROID_SDK_ROOT   Android SDK path for build-tools/platform-tools
@@ -66,6 +69,10 @@ EOF
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --download-only)
+        DOWNLOAD_ONLY=1
+        shift
+        ;;
       --install)
         DO_INSTALL=1
         shift
@@ -117,27 +124,33 @@ check_requirements() {
 
   local missing=0
   local tool
-  for tool in curl unzip zip python3 keytool; do
+  local required_tools=(curl unzip zip python3)
+  if [[ "${DOWNLOAD_ONLY}" -eq 0 ]]; then
+    required_tools+=(keytool)
+  fi
+  for tool in "${required_tools[@]}"; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
       warn "Missing required tool: ${tool}"
       missing=1
     fi
   done
 
-  if ! command -v zipalign >/dev/null 2>&1; then
-    warn "Missing Android SDK build-tool: zipalign"
-    warn "  Install via Android Studio SDK Manager or:"
-    warn "    sdkmanager \"build-tools;35.0.0\""
-    warn "  Then export ANDROID_HOME=\"\$HOME/Library/Android/sdk\" (or add build-tools/<ver> to PATH)."
-    missing=1
-  fi
+  if [[ "${DOWNLOAD_ONLY}" -eq 0 ]]; then
+    if ! command -v zipalign >/dev/null 2>&1; then
+      warn "Missing Android SDK build-tool: zipalign"
+      warn "  Install via Android Studio SDK Manager or:"
+      warn "    brew install --cask android-commandlinetools && sdkmanager \"build-tools;35.0.0\""
+      warn "  Then export ANDROID_HOME=\"\$HOME/Library/Android/sdk\" (or add build-tools/<ver> to PATH)."
+      missing=1
+    fi
 
-  if ! command -v apksigner >/dev/null 2>&1; then
-    warn "Missing Android SDK build-tool: apksigner"
-    warn "  Install via Android Studio SDK Manager or:"
-    warn "    sdkmanager \"build-tools;35.0.0\""
-    warn "  Then export ANDROID_HOME=\"\$HOME/Library/Android/sdk\" (or add build-tools/<ver> to PATH)."
-    missing=1
+    if ! command -v apksigner >/dev/null 2>&1; then
+      warn "Missing Android SDK build-tool: apksigner"
+      warn "  Install via Android Studio SDK Manager or:"
+      warn "    brew install --cask android-commandlinetools && sdkmanager \"build-tools;35.0.0\""
+      warn "  Then export ANDROID_HOME=\"\$HOME/Library/Android/sdk\" (or add build-tools/<ver> to PATH)."
+      missing=1
+    fi
   fi
 
   if [[ "${DO_INSTALL}" -eq 1 ]] && ! command -v adb >/dev/null 2>&1; then
@@ -442,6 +455,15 @@ main() {
   check_requirements
   download_apks
   download_psp_test
+
+  if [[ "${DOWNLOAD_ONLY}" -eq 1 ]]; then
+    log "Downloaded raw artifacts (--download-only):"
+    log "  APKs:     ${APKS_DIR}/*.apk"
+    log "  PSP test: ${PSP_TEST_DIR}/${PSP_TEST_BIN}"
+    log "Install Android build-tools (zipalign, apksigner) and re-run without --download-only to strip/re-sign."
+    return 0
+  fi
+
   prepare_all_apks
 
   log "Prepared artifacts:"

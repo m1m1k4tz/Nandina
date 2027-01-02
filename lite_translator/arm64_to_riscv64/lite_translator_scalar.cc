@@ -27,6 +27,7 @@ namespace berberis {
 
 void LiteTranslator::EmitZext32(Register dst, Register src) {
   as_.AddUw(dst, src, as_.zero);
+  reg_cache_.MarkHostRegZext32(dst);
 }
 
 void LiteTranslator::EmitSext32(Register dst, Register src) {
@@ -1308,7 +1309,12 @@ LiteTranslator::Register LiteTranslator::LogicalShiftedReg(LogicalShiftedRegOpco
   }
 
   if (!is_64bit) {
-    EmitZext32(res, res);
+    if (!invert && shift_amount == 0 && reg_cache_.IsHostRegZext32(src1) &&
+        reg_cache_.IsHostRegZext32(src2)) {
+      reg_cache_.MarkHostRegZext32(res);
+    } else {
+      EmitZext32(res, res);
+    }
   }
   if (opcode == LogicalShiftedRegOpcode::kAnds) {
     if (flags_live_) {
@@ -1346,14 +1352,15 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
   }
 
   Register res = reg_cache_.AllocTemp();
-  Register rhs = Rv64RegisterCache::kScratchReg;
+  Register rhs = src2;
+  const bool need_flags = (set_flags && flags_live_);
   if (shift_amount == 0) {
-    if (is_64bit) {
-      as_.Mv(rhs, src2);
-    } else {
+    if (!is_64bit && need_flags && !reg_cache_.IsHostRegZext32(src2)) {
+      rhs = Rv64RegisterCache::kScratchReg;
       EmitZext32(rhs, src2);
     }
   } else if (is_64bit) {
+    rhs = Rv64RegisterCache::kScratchReg;
     switch (shift_type) {
       case ShiftType::kLsl:
         as_.Slli(rhs, src2, shift_amount);
@@ -1369,6 +1376,7 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
         break;
     }
   } else {
+    rhs = Rv64RegisterCache::kScratchReg;
     switch (shift_type) {
       case ShiftType::kLsl:
         as_.Slliw(rhs, src2, shift_amount);
@@ -1383,7 +1391,9 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
         as_.Roriw(rhs, src2, shift_amount);
         break;
     }
-    EmitZext32(rhs, rhs);
+    if (need_flags) {
+      EmitZext32(rhs, rhs);
+    }
   }
 
   if (!set_flags || !flags_live_) {

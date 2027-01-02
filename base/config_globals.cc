@@ -262,7 +262,7 @@ bool IsAggressiveFlagElisionEnabled() {
 }
 
 uint32_t GetBigBlockMaxInsns() {
-  constexpr uint32_t kDefaultMaxInsns = 64;
+  constexpr uint32_t kDefaultMaxInsns = 128;
   constexpr uint32_t kHardMaxInsns = 256;
   if (const char* env = getenv("NANDINA_BIGBLOCK_MAX_INSNS"); env != nullptr && env[0] != '\0') {
     char* end_ptr = nullptr;

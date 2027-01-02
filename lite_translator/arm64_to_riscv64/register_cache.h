@@ -83,6 +83,7 @@ class Rv64RegisterCache {
     for (size_t i = 0; i < kNumTempRegs; ++i) {
       if ((temp_in_use_mask_ & (1u << i)) == 0) {
         temp_in_use_mask_ |= (1u << i);
+        temp_zext32_mask_ &= ~(1u << i);
         return kTempRegs[i];
       }
     }
@@ -93,6 +94,7 @@ class Rv64RegisterCache {
     for (size_t i = 0; i < kNumTempRegs; ++i) {
       if (kTempRegs[i] == reg) {
         temp_in_use_mask_ &= ~(1u << i);
+        temp_zext32_mask_ &= ~(1u << i);
         return;
       }
     }
@@ -107,7 +109,66 @@ class Rv64RegisterCache {
     return false;
   }
 
-  void ResetTemps() { temp_in_use_mask_ = 0; }
+  void ResetTemps() {
+    temp_in_use_mask_ = 0;
+    temp_zext32_mask_ = 0;
+  }
+
+  void MarkHostRegZext32(HostReg reg) {
+    for (size_t i = 0; i < kNumTempRegs; ++i) {
+      if (kTempRegs[i] == reg) {
+        temp_zext32_mask_ |= (1u << i);
+        return;
+      }
+    }
+    if (!enable_reg_mapping_) {
+      return;
+    }
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (kCacheRegs[i] == reg && entries_[i].guest_idx != kInvalidGuest) {
+        entries_[i].zext32 = true;
+        return;
+      }
+    }
+  }
+
+  void ClearHostRegZext32(HostReg reg) {
+    for (size_t i = 0; i < kNumTempRegs; ++i) {
+      if (kTempRegs[i] == reg) {
+        temp_zext32_mask_ &= ~(1u << i);
+        return;
+      }
+    }
+    if (!enable_reg_mapping_) {
+      return;
+    }
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (kCacheRegs[i] == reg && entries_[i].guest_idx != kInvalidGuest) {
+        entries_[i].zext32 = false;
+        return;
+      }
+    }
+  }
+
+  bool IsHostRegZext32(HostReg reg) const {
+    if (reg == Asm::zero) {
+      return true;
+    }
+    for (size_t i = 0; i < kNumTempRegs; ++i) {
+      if (kTempRegs[i] == reg) {
+        return (temp_zext32_mask_ & (1u << i)) != 0;
+      }
+    }
+    if (!enable_reg_mapping_) {
+      return false;
+    }
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (kCacheRegs[i] == reg && entries_[i].guest_idx != kInvalidGuest) {
+        return entries_[i].zext32;
+      }
+    }
+    return false;
+  }
 
   // Returns a host register holding guest X0..X30 or SP (idx 31).
   // When reg mapping is disabled, loads into a scratch temp register.
@@ -126,6 +187,7 @@ class Rv64RegisterCache {
     int victim = AllocCacheSlot();
     entries_[victim].guest_idx = guest_idx;
     entries_[victim].dirty = false;
+    entries_[victim].zext32 = false;
     entries_[victim].last_use = ++clock_;
     as_->Ld(kCacheRegs[victim], {.base = kStateReg, .disp = GuestSlotOffset(guest_idx)});
     return kCacheRegs[victim];
@@ -138,12 +200,14 @@ class Rv64RegisterCache {
       as_->Sd(value, {.base = kStateReg, .disp = GuestSlotOffset(guest_idx)});
       return;
     }
+    const bool zext = IsHostRegZext32(value);
     int slot = FindCacheSlot(guest_idx);
     if (slot < 0) {
       slot = AllocCacheSlot();
       entries_[slot].guest_idx = guest_idx;
     }
     entries_[slot].dirty = true;
+    entries_[slot].zext32 = zext;
     entries_[slot].last_use = ++clock_;
     HostReg dst = kCacheRegs[slot];
     if (dst != value) {
@@ -161,6 +225,7 @@ class Rv64RegisterCache {
       entries_[slot].guest_idx = guest_idx;
     }
     entries_[slot].dirty = true;
+    entries_[slot].zext32 = false;
     entries_[slot].last_use = ++clock_;
     return kCacheRegs[slot];
   }
@@ -188,6 +253,7 @@ class Rv64RegisterCache {
     for (size_t i = 0; i < kNumCacheRegs; ++i) {
       entries_[i].guest_idx = kInvalidGuest;
       entries_[i].dirty = false;
+      entries_[i].zext32 = false;
       entries_[i].last_use = 0;
     }
     clock_ = 0;
@@ -285,6 +351,7 @@ class Rv64RegisterCache {
   struct CacheEntry {
     uint8_t guest_idx = kInvalidGuest;
     bool dirty = false;
+    bool zext32 = false;
     uint32_t last_use = 0;
   };
 
@@ -333,6 +400,7 @@ class Rv64RegisterCache {
     }
     entries_[lru].guest_idx = kInvalidGuest;
     entries_[lru].dirty = false;
+    entries_[lru].zext32 = false;
     entries_[lru].last_use = 0;
     return static_cast<int>(lru);
   }
@@ -340,6 +408,7 @@ class Rv64RegisterCache {
   Asm* as_;
   bool enable_reg_mapping_;
   uint32_t temp_in_use_mask_ = 0;
+  uint32_t temp_zext32_mask_ = 0;
   uint32_t clock_ = 0;
   std::array<CacheEntry, kNumCacheRegs> entries_{};
 };

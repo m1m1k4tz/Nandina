@@ -10,7 +10,10 @@ BACKEND    ?= gles
 MAX_JITTER ?= 2.0
 OUT_DIR    ?= artifacts/bench_$(shell date +%Y%m%d_%H%M%S)
 
-.PHONY: help check-env preflight setup stress demo-ppsspp demo-game bench clean distclean
+REPO_ROOT  ?= $(abspath ../..)
+DOCKER_CTR ?= nandina-rv64-dev
+
+.PHONY: help check-env preflight fetch setup hotspots stress demo-ppsspp demo-game bench clean distclean
 
 help:
 	@echo "Nandina Benchmarking & Showcase Suite"
@@ -18,7 +21,9 @@ help:
 	@echo "Targets:"
 	@echo "  make check-env     Verify macOS tools (adb, zipalign, apksigner, python3, cmake, ANDROID_NDK_HOME) and ADB target"
 	@echo "  make preflight     Pin hypervisor to Apple Silicon P-cores, check jitter <= $(MAX_JITTER)%, and inspect guest GPU"
+	@echo "  make fetch         Download official Mindustry, Shattered Pixel Dungeon, PPSSPP APKs & PSP ROM (no SDK tools needed)"
 	@echo "  make setup         Download, repackage (arm64-v8a-only), install APKs, and push PSP benchmark ROM"
+	@echo "  make hotspots      Run 8-kernel CLI hotspot suite (ARM64 via Nandina vs. native RV64) in QEMU"
 	@echo "  make stress        Build and run arm64-v8a (translated) + riscv64 (native) nandina_stress binaries"
 	@echo "  make demo-ppsspp   Capture PPSSPP direct-boot video + logcat + simpleperf ($(DURATION)s)"
 	@echo "  make demo-game     Capture $(PKG) video + logcat + simpleperf ($(DURATION)s)"
@@ -67,8 +72,20 @@ preflight:
 	python3 scripts/macos_host_guard.py --pin-host --max-jitter $(MAX_JITTER)
 	./scripts/check_guest_gpu.sh
 
+fetch:
+	./scripts/prepare_showcase_apks.sh --download-only
+
 setup:
 	./scripts/prepare_showcase_apks.sh --install
+
+hotspots:
+	docker exec -w "$(REPO_ROOT)" "$(DOCKER_CTR)" bash -lc '\
+		echo "=== Native RV64 (VLEN=128) ==="; \
+		qemu-riscv64-static -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128,zba=true,zbb=true,zicond=true,zfa=true,zvbb=true ./build-riscv64/bench_hotspots_riscv64 --checksum; \
+		echo "=== ARM64 via Nandina (VLEN=128) ==="; \
+		qemu-riscv64-static -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=128,zba=true,zbb=true,zicond=true,zfa=true,zvbb=true ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/bench_hotspots_arm64 --checksum; \
+		echo "=== ARM64 via Nandina (VLEN=256) ==="; \
+		qemu-riscv64-static -L /usr/riscv64-linux-gnu -cpu rv64,v=true,vlen=256,zba=true,zbb=true,zicond=true,zfa=true,zvbb=true ./build-riscv64/nandina_program_runner_arm64 ./build-riscv64/bench_hotspots_arm64 --checksum'
 
 stress:
 	./stress/build_and_run.sh
