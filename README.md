@@ -207,35 +207,42 @@ cmake --build build-riscv64 --target \
 ./tools/e2e_cuttlefish_riscv64.sh --resume --timeout 1800
 
 # Run full performance matrix + JSON report & optional regression gate against an already-booted VM:
+# (Uses SHA-256 hash-cached adb push; add --stop-ui to pause surfaceflinger/bootanim during benchmarks)
 ./tools/e2e_cuttlefish_riscv64.sh --skip-boot --perf --runs 3 --width 60 --height 36 --iters 10000 \
   --report build-riscv64/perf_report.json
 # Optional regression check:
 # ./tools/e2e_cuttlefish_riscv64.sh --skip-boot --perf --compare baseline.json --max-regression 15
+
+# Instant QMP VM freeze/unfreeze (0% CPU when idle, <0.1s resume):
+./tools/e2e_cuttlefish_riscv64.sh --vm-pause
+./tools/e2e_cuttlefish_riscv64.sh --vm-cont
 ```
 
-### Live Android 17 RISC-V64 Performance Results (QEMU 10.2.90 RVA23, 6 vCPUs)
+### Live Android 17 RISC-V64 Performance Results (Native `aarch64` QEMU `v10.2.4` RVA23, 6 vCPUs, 1 GiB TCG Cache)
+
+Replacing the stock Rosetta-emulated `x86_64` QEMU binary inside `cuttlefish` with a native `aarch64` QEMU `v10.2.4` build (`-accel tcg,thread=multi,tb-size=1024`, `zvbb,zvkb,zicond,zfa`) cuts Android 17 `--resume` boot time from ~38 min down to **4m 43s (`283s`, `8.2×` faster)** (`NetBpfLoad` at `63s`) and speeds up live benchmarks by **3.9×–6.5×**.
 
 #### RVA23 Microbenchmark ([`examples/bench_rva23_arm64.cc`](examples/bench_rva23_arm64.cc), `iters=10000`, median of 3 runs)
-Bit-exact checksum `ab79b0729a9e762d` across all modes:
+Bit-exact checksum `ab79b0729a9e762d` across all modes (`rva23_rvv` auto-detected via Linux 6.19 `riscv_hwprobe`):
 
 | Kernel / Total | `interpreter` | `rva22_rvv` | `rva23_rvv` | RVA23 vs. RVA22 |
 |---|---:|---:|---:|---:|
-| `zicond_csel` (`CSEL`/`CSINC`/`CSINV`/`CSNEG`) | 164.35 ms | 108.89 ms | **76.08 ms** | **1.43×** |
-| `zalasr_ldar_stlr` (`LDAR*`/`STLR*`) | 154.28 ms | 46.22 ms | 77.05 ms | 0.60× *(QEMU TCG atomic helper overhead)* |
-| `zfa_fmov_fjcvtzs` (`FMOV #imm` + `FJCVTZS`) | 2,390.16 ms | 749.38 ms | **375.01 ms** | **2.00×** |
-| `zvbb_neon_bitmanip` (`RBIT`/`CNT`/`CLZ`/`BIC`/`REV*`) | 612.60 ms | 525.86 ms | **247.83 ms** | **2.12×** |
-| **Total** | **3,383.65 ms** | **1,502.92 ms** | **698.51 ms** | **2.15×** (**4.84×** vs. Tier-0) |
+| `zicond_csel` (`CSEL`/`CSINC`/`CSINV`/`CSNEG`) | 83.38 ms | 9.65 ms | **8.19 ms** | **1.18×** |
+| `zalasr_ldar_stlr` (`LDAR*`/`STLR*`) | 85.01 ms | 9.47 ms | **8.17 ms** | **1.16×** |
+| `zfa_fmov_fjcvtzs` (`FMOV #imm` + `FJCVTZS`) | 550.61 ms | 50.25 ms | **46.12 ms** | **1.09×** |
+| `zvbb_neon_bitmanip` (`RBIT`/`CNT`/`CLZ`/`BIC`/`REV*`) | 245.72 ms | 105.81 ms | **43.12 ms** | **2.45×** |
+| **Total** | **945.09 ms** | **166.50 ms** | **106.87 ms** | **1.56×** (**8.84×** vs. Tier-0) |
 
 #### Raymarcher `60x36` ([`examples/raymarcher_arm64.cc`](examples/raymarcher_arm64.cc), median of 3 runs)
 Bit-exact checksum `339b45295a73e903` across all 5 modes (including native RV64):
 
-| Mode | Median | Min | Speedup vs. Tier-0 |
-|---|---:|---:|---:|
-| `native_riscv64` (`raymarcher_riscv64`) | 215.76 ms | 166.32 ms | *(native baseline)* |
-| `interpreter` (`NANDINA_MODE=interpreter`) | 20,794.46 ms | 17,151.78 ms | 1.00× |
-| `rva22_scalar` (`RVV=0, RVA23=0`) | 6,421.02 ms | 4,736.70 ms | 3.24× |
-| `rva22_rvv` (`RVV=1, RVA23=0`) | 4,799.49 ms | 4,088.16 ms | 4.33× |
-| `rva23_rvv` (`RVV=1, RVA23=1`) | 5,554.65 ms | **3,968.17 ms** | 3.74× *(5.24× min)* |
+| Mode | Median | Min | Speedup vs. Tier-0 | Overhead vs. Native RV64 |
+|---|---:|---:|---:|---:|
+| `native_riscv64` (`raymarcher_riscv64`) | 114.32 ms | 105.15 ms | *(native baseline)* | 1.00× |
+| `interpreter` (`NANDINA_MODE=interpreter`) | 9,748.37 ms | 9,607.63 ms | 1.00× | 85.27× |
+| `rva22_scalar` (`RVV=0, RVA23=0`) | **1,233.02 ms** | **1,103.94 ms** | **7.91×** | **10.79×** |
+| `rva22_rvv` (`RVV=1, RVA23=0`) | 1,233.57 ms | 1,189.65 ms | **7.90×** | 10.79× |
+| `rva23_rvv` (`RVV=1`, `riscv_hwprobe` auto) | 1,551.12 ms | 1,200.94 ms | **6.28×** *(8.00× min)* | 13.57× |
 
 ---
 
