@@ -277,6 +277,22 @@ void ElfSignatureScanner::RegisterBuiltinSignatures() {
       },
   });
 
+  // 4b. Bionic / glibc arm-optimized-routines AArch64 memcmp prologue:
+  //   cmp x2, #16             (0xf100405f)
+  //   b.lo <less16>           (0x54000003 masked)
+  //   ldp x3, x5, [x0]        (0xa9401403)
+  //   ldp x4, x6, [x1]        (0xa9401824)
+  signatures_.push_back(AArch64FunctionSignature{
+      .kind = ElfHookKind::kMemcmp,
+      .name = "aarch64_bionic_memcmp",
+      .pattern = {
+          {kExact, 0xf100405fu},
+          {kBcondMask, 0x54000003u},
+          {kExact, 0xa9401403u},
+          {kExact, 0xa9401824u},
+      },
+  });
+
   // 5. Canonical stripped zlib/adler32 AArch64 routine:
   //   lsr  w3, w0, #16        (0x53107c03)
   //   and  w0, w0, #0xffff    (0x12003c00)

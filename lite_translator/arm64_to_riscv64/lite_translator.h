@@ -27,6 +27,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_arch.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "lite_translator/arm64_to_riscv64/freg_cache.h"
 #include "lite_translator/arm64_to_riscv64/register_cache.h"
 #include "lite_translator/arm64_to_riscv64/vreg_cache.h"
 #include "lite_translator/arm64_to_riscv64/stack_frame_fsm.h"
@@ -289,6 +290,11 @@ class LiteTranslator {
     Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
     std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
+    std::vector<Rv64FpRegCache::SavedFEntry> mapped_fentries;
+    bool restore_vtype;
+    uint8_t vtype_vl;
+    Asm::Vsew vtype_sew;
+    Asm::Vlmul vtype_lmul;
   };
 
   struct RecoveryStub {
@@ -297,6 +303,7 @@ class LiteTranslator {
     Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
     std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
+    std::vector<Rv64FpRegCache::SavedFEntry> mapped_fentries;
   };
 
   struct SideExitStub {
@@ -307,6 +314,7 @@ class LiteTranslator {
     Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
     std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
+    std::vector<Rv64FpRegCache::SavedFEntry> mapped_fentries;
   };
 
   struct LiteralSlot {
@@ -414,6 +422,7 @@ class LiteTranslator {
   bool success_ = true;
   bool rvv128_enabled_ = false;
   Rv64VectorCache vreg_cache_;
+  Rv64FpRegCache freg_cache_;
   bool fpcr_zero_verified_ = false;
   bool loop_kills_flags_before_read_ = false;
   Asm::Label* loop_preload_label_ = nullptr;

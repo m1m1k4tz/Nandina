@@ -127,7 +127,8 @@ LiteTranslator::LiteTranslator(MachineCode* machine_code,
       pc_(start_pc),
       params_(params),
       rvv128_enabled_(HostSupportsRvv128()),
-      vreg_cache_(&as_, rvv128_enabled_ && params.enable_reg_mapping) {}
+      vreg_cache_(&as_, rvv128_enabled_ && params.enable_reg_mapping),
+      freg_cache_(&as_, params.enable_reg_mapping) {}
 
 void LiteTranslator::StartRegion(GuestAddr start_pc,
                                  uint32_t loop_preload_gpr_mask,
@@ -151,6 +152,7 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
   reg_cache_.ResetTemps();
   reg_cache_.InvalidateAll();
   vreg_cache_.InvalidateAll();
+  freg_cache_.InvalidateAll();
 
   // Emit Zicfilp wildcard landing pad at region entry when enabled.
   if (device_arch_info::GetRiscv64Capabilities().has_zicfilp) {
@@ -550,6 +552,7 @@ void LiteTranslator::EmitCryptoThunk2(DiskRelocSymbol sym, uint8_t rd, uint8_t r
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   as_.Addi(as_.a0, Rv64RegisterCache::kStateReg, SimdRegOffset(rd));
   as_.Addi(as_.a1, Rv64RegisterCache::kStateReg, SimdRegOffset(rn));
   EmitLoadHostSymbol(as_.t0, sym);
@@ -560,6 +563,7 @@ void LiteTranslator::EmitCryptoThunk3(DiskRelocSymbol sym, uint8_t rd, uint8_t r
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   as_.Addi(as_.a0, Rv64RegisterCache::kStateReg, SimdRegOffset(rd));
   as_.Addi(as_.a1, Rv64RegisterCache::kStateReg, SimdRegOffset(rn));
   as_.Addi(as_.a2, Rv64RegisterCache::kStateReg, SimdRegOffset(rm));
@@ -575,6 +579,7 @@ void LiteTranslator::EmitCryptoThunkPmull(DiskRelocSymbol sym,
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   as_.Addi(as_.a0, Rv64RegisterCache::kStateReg, SimdRegOffset(rd));
   as_.Addi(as_.a1, Rv64RegisterCache::kStateReg, SimdRegOffset(rn));
   as_.Addi(as_.a2, Rv64RegisterCache::kStateReg, SimdRegOffset(rm));
@@ -592,6 +597,7 @@ void LiteTranslator::EmitDeferredStubs() {
     }
     reg_cache_.EmitFlushEntries(fb.mapped_entries);
     vreg_cache_.EmitFlushEntries(fb.mapped_ventries);
+    freg_cache_.EmitFlushEntries(fb.mapped_fentries);
     EmitLoadGuestAddr(as_.t0, fb.insn_pc);
     as_.Sd(as_.t0,
            {.base = Rv64RegisterCache::kStateReg,
@@ -627,6 +633,10 @@ void LiteTranslator::EmitDeferredStubs() {
 
     reg_cache_.EmitReloadEntries(fb.mapped_entries);
     vreg_cache_.EmitReloadEntries(fb.mapped_ventries);
+    freg_cache_.EmitReloadEntries(fb.mapped_fentries);
+    if (fb.restore_vtype) {
+      as_.Vsetivli(as_.zero, fb.vtype_vl, fb.vtype_sew, fb.vtype_lmul);
+    }
     if (fb.lazy_flag_op != Rv64LazyFlagOp::kNone) {
       // s9/s10 are callee-saved across InterpretSingleInsn; restore lazy op tag for hot path.
       as_.Li(Rv64RegisterCache::kLazyFlagOpReg, static_cast<int64_t>(fb.lazy_flag_op));
@@ -645,6 +655,7 @@ void LiteTranslator::EmitDeferredStubs() {
     }
     reg_cache_.EmitFlushEntries(rec.mapped_entries);
     vreg_cache_.EmitFlushEntries(rec.mapped_ventries);
+    freg_cache_.EmitFlushEntries(rec.mapped_fentries);
     EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, rec.insn_pc);
     EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
     as_.Jr(as_.t1);
@@ -662,6 +673,7 @@ void LiteTranslator::EmitDeferredStubs() {
     }
     reg_cache_.EmitFlushEntries(se.mapped_entries);
     vreg_cache_.EmitFlushEntries(se.mapped_ventries);
+    freg_cache_.EmitFlushEntries(se.mapped_fentries);
     if (params_.allow_dispatch) {
       EmitDirectDispatchReloc(se.target_pc, se.check_pending_signals);
     } else {
@@ -676,6 +688,7 @@ void LiteTranslator::EmitInterpreterFallback(bool ends_region) {
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
 
   EmitLoadGuestAddr(as_.t0, pc_);
   as_.Sd(as_.t0,
@@ -710,12 +723,31 @@ LiteTranslator::Asm::Label* LiteTranslator::AddDeferredFallback(Asm::Label* resu
   auto* slow = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
   auto vmapped = vreg_cache_.CaptureMappedEntries();
+  auto fmapped = freg_cache_.CaptureMappedEntries();
+  size_t dirty_f = 0;
+  for (const auto& e : fmapped) {
+    if (e.dirty) ++dirty_f;
+  }
+  size_t dirty_v = 0;
+  for (const auto& e : vmapped) {
+    if (e.dirty) ++dirty_v;
+  }
   // Estimate size of deferred stub conservatively to keep Bcc offsets in +/-4096.
   estimated_epilogue_bytes_ +=
-      176 + mapped.size() * 8 + vmapped.size() * 16 +
+      160 + mapped.size() * 8 + (dirty_v + vmapped.size()) * 8 +
+      dirty_f * 12 + fmapped.size() * 4 +
       (lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 144 : 0);
-  deferred_fallbacks_.push_back(DeferredFallback{
-      slow, resume_label, pc_, lazy_flag_op_, std::move(mapped), std::move(vmapped)});
+  deferred_fallbacks_.push_back(DeferredFallback{slow,
+                                                 resume_label,
+                                                 pc_,
+                                                 lazy_flag_op_,
+                                                 std::move(mapped),
+                                                 std::move(vmapped),
+                                                 std::move(fmapped),
+                                                 vreg_cache_.has_vtype(),
+                                                 vreg_cache_.cur_vl(),
+                                                 vreg_cache_.cur_sew(),
+                                                 vreg_cache_.cur_lmul()});
   return slow;
 }
 
@@ -723,11 +755,20 @@ LiteTranslator::Asm::Label* LiteTranslator::MakeRecoveryLabel() {
   auto* label = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
   auto vmapped = vreg_cache_.CaptureMappedEntries();
+  auto fmapped = freg_cache_.CaptureMappedEntries();
+  size_t dirty_f = 0;
+  for (const auto& e : fmapped) {
+    if (e.dirty) ++dirty_f;
+  }
+  size_t dirty_v = 0;
+  for (const auto& e : vmapped) {
+    if (e.dirty) ++dirty_v;
+  }
   estimated_epilogue_bytes_ +=
-      64 + mapped.size() * 8 + vmapped.size() * 12 +
+      64 + mapped.size() * 4 + dirty_v * 8 + dirty_f * 12 +
       (lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 144 : 0);
-  recovery_stubs_.push_back(
-      RecoveryStub{label, pc_, lazy_flag_op_, std::move(mapped), std::move(vmapped)});
+  recovery_stubs_.push_back(RecoveryStub{
+      label, pc_, lazy_flag_op_, std::move(mapped), std::move(vmapped), std::move(fmapped)});
   return label;
 }
 
@@ -737,8 +778,17 @@ LiteTranslator::Asm::Label* LiteTranslator::AddSideExit(GuestAddr target_pc,
   auto* label = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
   auto vmapped = vreg_cache_.CaptureMappedEntries();
+  auto fmapped = freg_cache_.CaptureMappedEntries();
+  size_t dirty_f = 0;
+  for (const auto& e : fmapped) {
+    if (e.dirty) ++dirty_f;
+  }
+  size_t dirty_v = 0;
+  for (const auto& e : vmapped) {
+    if (e.dirty) ++dirty_v;
+  }
   estimated_epilogue_bytes_ +=
-      96 + mapped.size() * 8 + vmapped.size() * 12 +
+      96 + mapped.size() * 4 + dirty_v * 8 + dirty_f * 12 +
       (flags_live && lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 144 : 0);
   side_exits_.push_back(SideExitStub{label,
                                      target_pc,
@@ -746,7 +796,8 @@ LiteTranslator::Asm::Label* LiteTranslator::AddSideExit(GuestAddr target_pc,
                                      flags_live,
                                      lazy_flag_op_,
                                      std::move(mapped),
-                                     std::move(vmapped)});
+                                     std::move(vmapped),
+                                     std::move(fmapped)});
   return label;
 }
 
@@ -754,6 +805,7 @@ void LiteTranslator::ExitRegion(GuestAddr target_pc, bool check_pending_signals)
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   if (params_.allow_dispatch) {
     EmitDirectDispatchReloc(target_pc, check_pending_signals);
   } else {
@@ -770,6 +822,7 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   if (params_.allow_dispatch) {
     EmitIndirectDispatchReloc(Rv64RegisterCache::kInsnAddrReg);
   } else {
@@ -855,6 +908,7 @@ void LiteTranslator::BranchLink(int32_t offset) {
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   if (params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
     EmitShadowReturnPush(pc_ + 4);
     EmitDirectDispatchReloc(target, /*check_pending_signals=*/offset <= 0);
@@ -896,6 +950,7 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
 
   if (is_loop_carried_backedge) {
     vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   }
   auto* taken_label = as_.MakeLabel();
   std::vector<Rv64RegisterCache::SavedEntry> loop_flush_entries;
@@ -921,6 +976,7 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
       } else {
         reg_cache_.FlushAll();
         vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
       }
     }
     // s9/s10 still hold (lazy_lhs, lazy_rhs) untouched by FlushAll/Materialize.
@@ -932,6 +988,7 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
     } else {
       reg_cache_.FlushAll();
       vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
     }
     ScopedTemp cond_val(&reg_cache_);
     EmitEvalCondition(cond_val, cond);
@@ -999,6 +1056,7 @@ void LiteTranslator::BranchRegister(Register target) {
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   if (params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
     EmitIndirectPicDispatch(pc_);
   } else {
@@ -1017,6 +1075,7 @@ void LiteTranslator::BranchLinkRegister(Register target) {
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   if (params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
     EmitShadowReturnPush(pc_ + 4);
     EmitIndirectPicDispatch(pc_);
@@ -1036,6 +1095,7 @@ void LiteTranslator::Return(Register target) {
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   if (params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
     EmitShadowReturnDispatch();
   } else {
@@ -1084,11 +1144,13 @@ void LiteTranslator::CompareAndBranch(bool is_nonzero,
   std::vector<Rv64RegisterCache::SavedEntry> loop_flush_entries;
   if (is_loop_carried_backedge) {
     vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
     reg_cache_.FlushExtrasOutsideLoopEntry(loop_entry_snapshot_);
     loop_flush_entries = reg_cache_.CaptureMappedEntries();
   } else {
     reg_cache_.FlushAll();
     vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
   }
 
   auto* taken_label = as_.MakeLabel();
@@ -1171,6 +1233,7 @@ void LiteTranslator::TestAndBranch(bool is_nonzero, Register src, uint8_t bit, i
   }
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
 
   auto* taken_label = as_.MakeLabel();
   if (is_nonzero) {
@@ -1315,6 +1378,7 @@ void LiteTranslator::IcIvau(uint8_t rt) {
   as_.Mv(Rv64RegisterCache::kScratchReg, addr);
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
 
   EmitLoadGuestAddr(as_.t0, pc_);
   as_.Sd(as_.t0,
@@ -1345,6 +1409,7 @@ void LiteTranslator::IcIallu() {
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
   vreg_cache_.FlushAll();
+  freg_cache_.FlushAll();
 
   EmitLoadGuestAddr(as_.t0, pc_);
   as_.Sd(as_.t0,

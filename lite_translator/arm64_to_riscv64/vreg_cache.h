@@ -59,6 +59,24 @@ class Rv64VectorCache {
   bool has_dirty() const { return dirty_mask_ != 0; }
   bool has_mapped() const { return mapped_mask_ != 0; }
 
+  // Region-local RVV vtype/vl tracking to eliminate redundant vsetivli stalls.
+  void EnsureVtype(uint8_t vl, Asm::Vsew sew, Asm::Vlmul lmul = Asm::Vlmul::kM1) {
+    if (vtype_valid_ && cur_vl_ == vl && cur_sew_ == sew && cur_lmul_ == lmul) {
+      return;
+    }
+    as_->Vsetivli(as_->zero, vl, sew, lmul);
+    vtype_valid_ = true;
+    cur_vl_ = vl;
+    cur_sew_ = sew;
+    cur_lmul_ = lmul;
+  }
+
+  void InvalidateVtype() { vtype_valid_ = false; }
+  bool has_vtype() const { return vtype_valid_; }
+  uint8_t cur_vl() const { return cur_vl_; }
+  Asm::Vsew cur_sew() const { return cur_sew_; }
+  Asm::Vlmul cur_lmul() const { return cur_lmul_; }
+
   static int32_t SimdRegOffset(uint8_t vreg) {
     CHECK_LT(vreg, 32);
     return static_cast<int32_t>(offsetof(ThreadState, cpu.v) +
@@ -160,7 +178,7 @@ class Rv64VectorCache {
     if (slot < 0 || !entries_[slot].dirty) {
       return;
     }
-    as_->Vsetivli(as_->zero, 2, Asm::Vsew::kE64);
+    EnsureVtype(2, Asm::Vsew::kE64);
     EmitVse(kCacheVRegs[slot], guest_v, /*elem_size_log2=*/3);
     entries_[slot].dirty = false;
     dirty_mask_ &= static_cast<uint16_t>(~(1u << slot));
@@ -186,7 +204,7 @@ class Rv64VectorCache {
     if (!enabled_ || dirty_mask_ == 0) {
       return;
     }
-    as_->Vsetivli(as_->zero, 2, Asm::Vsew::kE64);
+    EnsureVtype(2, Asm::Vsew::kE64);
     for (size_t i = 0; i < kNumCacheVRegs; ++i) {
       if (entries_[i].guest_v != kInvalidGuestV && entries_[i].dirty) {
         EmitVse(kCacheVRegs[i], entries_[i].guest_v, /*elem_size_log2=*/3);
@@ -210,6 +228,7 @@ class Rv64VectorCache {
     mapped_mask_ = 0;
     dirty_mask_ = 0;
     clock_ = 0;
+    vtype_valid_ = false;
   }
 
   std::vector<SavedVEntry> CaptureMappedEntries() const {
@@ -323,6 +342,10 @@ class Rv64VectorCache {
   uint16_t mapped_mask_ = 0;
   uint16_t dirty_mask_ = 0;
   uint32_t clock_ = 0;
+  bool vtype_valid_ = false;
+  uint8_t cur_vl_ = 0;
+  Asm::Vsew cur_sew_ = Asm::Vsew::kE8;
+  Asm::Vlmul cur_lmul_ = Asm::Vlmul::kM1;
   std::array<VCacheEntry, kNumCacheVRegs> entries_{};
 };
 

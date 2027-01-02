@@ -514,10 +514,17 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
             add_reg((insn >> 10) & 31u);  // MADD/MSUB Ra
           }
         } else if ((op0 & 0x5u) == 0x4u) {
-          // Loads and stores: Rn=[9:5], plus Rt=[4:0] for non-SIMD (bit26=0).
+          // Loads and stores: Rn=[9:5], plus Rt=[4:0] for non-SIMD (bit26=0),
+          // Rm=[20:16] for register-offset loads/stores, and Rt2=[14:10] for LDP/STP.
           add_reg((insn >> 5) & 31u);
           if (((insn >> 26) & 1u) == 0) {
             add_reg(insn & 31u);
+            if ((insn & 0x3a00'0000u) == 0x2800'0000u) {
+              add_reg((insn >> 10) & 31u);  // LDP/STP Rt2
+            }
+          }
+          if ((insn & 0x3b20'0c00u) == 0x3820'0800u) {
+            add_reg((insn >> 16) & 31u);  // [Rn, Rm, extend/shift]
           }
         } else if ((insn & 0x7e00'0000u) == 0x3400'0000u ||
                    (insn & 0x7e00'0000u) == 0x3600'0000u) {

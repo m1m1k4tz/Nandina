@@ -58,6 +58,18 @@ __attribute__((used, __visibility__("hidden"))) extern "C" void helper_HandleInt
       "mv a0, fp\n"                                                     \
                                                                         \
       /* Epilogue */                                                    \
+      "fld fs0, 104(sp)\n"                                              \
+      "fld fs1, 112(sp)\n"                                              \
+      "fld fs2, 120(sp)\n"                                              \
+      "fld fs3, 128(sp)\n"                                              \
+      "fld fs4, 136(sp)\n"                                              \
+      "fld fs5, 144(sp)\n"                                              \
+      "fld fs6, 152(sp)\n"                                              \
+      "fld fs7, 160(sp)\n"                                              \
+      "fld fs8, 168(sp)\n"                                              \
+      "fld fs9, 176(sp)\n"                                              \
+      "fld fs10, 184(sp)\n"                                             \
+      "fld fs11, 192(sp)\n"                                             \
       "ld ra, 96(sp)\n"                                                 \
       "ld fp, 88(sp)\n"                                                 \
       "ld s1, 80(sp)\n"                                                 \
@@ -71,7 +83,7 @@ __attribute__((used, __visibility__("hidden"))) extern "C" void helper_HandleInt
       "ld s9, 16(sp)\n"                                                 \
       "ld s10, 8(sp)\n"                                                 \
       "ld s11, 0(sp)\n"                                                 \
-      "addi sp, sp, 112\n"                                              \
+      "addi sp, sp, 208\n"                                              \
                                                                         \
       EXIT_INSN                                                         \
       ::[InsnAddr] "I"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
@@ -93,13 +105,13 @@ extern "C" {
   // That means stack is always 0 mod 16 on function entry.
   // See https://riscv.org/wp-content/uploads/2015/01/riscv-calling.pdf (18.2).
   //
-  // We are saving all general purpose callee saved registers.
-  // TODO(b/352784623): Save fp registers when we start using them.
+  // We are saving all general-purpose and floating-point callee-saved registers
+  // (s1..s11, fp, ra, fs0..fs11) because LiteTranslator's scalar FP cache uses fs0..fs11.
 
   // clang-format off
   asm(
     // Prologue
-      "addi sp, sp, -112\n"
+      "addi sp, sp, -208\n"
       "sd s11, 0(sp)\n"
       "sd s10, 8(sp)\n"
       "sd s9, 16(sp)\n"
@@ -113,6 +125,18 @@ extern "C" {
       "sd s1, 80(sp)\n"
       "sd fp, 88(sp)\n"
       "sd ra, 96(sp)\n"
+      "fsd fs0, 104(sp)\n"
+      "fsd fs1, 112(sp)\n"
+      "fsd fs2, 120(sp)\n"
+      "fsd fs3, 128(sp)\n"
+      "fsd fs4, 136(sp)\n"
+      "fsd fs5, 144(sp)\n"
+      "fsd fs6, 152(sp)\n"
+      "fsd fs7, 160(sp)\n"
+      "fsd fs8, 168(sp)\n"
+      "fsd fs9, 176(sp)\n"
+      "fsd fs10, 184(sp)\n"
+      "fsd fs11, 192(sp)\n"
 
       // Set state pointer.
       "mv fp, a0\n"  // kStateRegister, kOmitFramePointer
