@@ -11,7 +11,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ARTIFACTS_DIR="${SCRIPT_DIR}/artifacts"
+ARTIFACTS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)/artifacts"
 APKS_DIR="${ARTIFACTS_DIR}/apks"
 PSP_TEST_DIR="${ARTIFACTS_DIR}/psp_test"
 KEYSTORE_PATH="${ARTIFACTS_DIR}/debug.keystore"

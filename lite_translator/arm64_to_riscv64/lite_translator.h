@@ -384,6 +384,7 @@ class LiteTranslator {
   void EmitPackNzcvSubUnconditional(Register lhs, Register rhs, Register res, bool is_64bit);
   void EmitPackNzcvLogicUnconditional(Register res, bool is_64bit);
   void EmitDeferredStubs();
+  void EmitGuardDefaultFpcr(Asm::Label* slow_label);
 
   static int32_t SimdRegOffset(uint8_t vreg) {
     CHECK_LT(vreg, kNumGuestSimdRegs);
@@ -406,6 +407,8 @@ class LiteTranslator {
   bool is_region_end_reached_ = false;
   bool success_ = true;
   bool rvv128_enabled_ = false;
+  bool fpcr_zero_verified_ = false;
+  Asm::Label* loop_header_label_ = nullptr;
   size_t estimated_epilogue_bytes_ = 256;
   std::vector<DeferredFallback> deferred_fallbacks_;
   std::vector<RecoveryStub> recovery_stubs_;

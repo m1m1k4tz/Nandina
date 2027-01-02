@@ -461,7 +461,8 @@ Riscv64Capabilities ApplyRiscv64CapabilityOverrides(Riscv64Capabilities caps) {
       caps.has_zicond = true;
       caps.has_zfa = true;
       caps.has_zvbb = caps.SupportsRvv128();
-      caps.has_zalasr = true;
+      // Keep probed caps.has_zalasr unless explicitly overridden via NANDINA_ZALASR=1,
+      // because QEMU/hosts without Zalasr trap with SIGILL on acquire/release loads/stores.
     }
 
     ApplyBoolOverride("NANDINA_ZICOND", "ro.nandina.zicond", &caps.has_zicond);

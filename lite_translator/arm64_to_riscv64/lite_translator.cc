@@ -135,6 +135,8 @@ void LiteTranslator::StartRegion(GuestAddr start_pc) {
   lazy_flag_op_ = Rv64LazyFlagOp::kNone;
   is_region_end_reached_ = false;
   success_ = true;
+  fpcr_zero_verified_ = false;
+  loop_header_label_ = nullptr;
   estimated_epilogue_bytes_ = 256;
   deferred_fallbacks_.clear();
   recovery_stubs_.clear();
@@ -191,6 +193,13 @@ void LiteTranslator::StartRegion(GuestAddr start_pc) {
     EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryHandleLiteCounterThresholdReached);
     as_.Jr(as_.t1);
     as_.Bind(cont);
+  }
+
+  // Bind in-region self-loop header after optional profiling counter so hot
+  // backward branches bypass both TranslationCache dispatch and counter updates.
+  if (params_.allow_in_region_loops) {
+    loop_header_label_ = as_.MakeLabel();
+    as_.Bind(loop_header_label_);
   }
 }
 
@@ -579,6 +588,19 @@ void LiteTranslator::EmitDeferredStubs() {
     as_.Sb(as_.t0,
            {.base = Rv64RegisterCache::kStateReg,
             .disp = static_cast<int32_t>(offsetof(ThreadState, residence))});
+
+    // If InterpretSingleInsn ran with non-default FPCR (e.g. FZ/DN/rounding mode),
+    // exit cleanly instead of resuming into a region that assumes cached_fpcr == 0.
+    auto* resume_inline = as_.MakeLabel();
+    as_.Lwu(as_.t0,
+            {.base = Rv64RegisterCache::kStateReg,
+             .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.cached_fpcr))});
+    as_.Beqz(as_.t0, *resume_inline);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, fb.insn_pc + 4);
+    EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+    as_.Jr(as_.t1);
+    as_.Bind(resume_inline);
+
     reg_cache_.EmitReloadEntries(fb.mapped_entries);
     if (fb.lazy_flag_op != Rv64LazyFlagOp::kNone) {
       // s9/s10 are callee-saved across InterpretSingleInsn; restore lazy op tag for hot path.
@@ -623,6 +645,7 @@ void LiteTranslator::EmitDeferredStubs() {
 }
 
 void LiteTranslator::EmitInterpreterFallback(bool ends_region) {
+  fpcr_zero_verified_ = false;
   MaterializeLazyFlags();
   reg_cache_.FlushAll();
 
@@ -658,9 +681,9 @@ void LiteTranslator::EmitInterpreterFallback(bool ends_region) {
 LiteTranslator::Asm::Label* LiteTranslator::AddDeferredFallback(Asm::Label* resume_label) {
   auto* slow = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
-  // Estimate size of deferred stub (~100 bytes + 8 bytes per mapped entry + optional lazy pack).
+  // Estimate size of deferred stub conservatively to keep Bcc offsets in +/-4096.
   estimated_epilogue_bytes_ +=
-      112 + mapped.size() * 8 + (lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 96 : 0);
+      176 + mapped.size() * 8 + (lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 144 : 0);
   deferred_fallbacks_.push_back(
       DeferredFallback{slow, resume_label, pc_, lazy_flag_op_, std::move(mapped)});
   return slow;
@@ -670,7 +693,7 @@ LiteTranslator::Asm::Label* LiteTranslator::MakeRecoveryLabel() {
   auto* label = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
   estimated_epilogue_bytes_ +=
-      48 + mapped.size() * 4 + (lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 96 : 0);
+      64 + mapped.size() * 8 + (lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 144 : 0);
   recovery_stubs_.push_back(RecoveryStub{label, pc_, lazy_flag_op_, std::move(mapped)});
   return label;
 }
@@ -681,7 +704,7 @@ LiteTranslator::Asm::Label* LiteTranslator::AddSideExit(GuestAddr target_pc,
   auto* label = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
   estimated_epilogue_bytes_ +=
-      64 + mapped.size() * 4 + (flags_live && lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 96 : 0);
+      96 + mapped.size() * 8 + (flags_live && lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 144 : 0);
   side_exits_.push_back(
       SideExitStub{label, target_pc, check_pending_signals, flags_live, lazy_flag_op_, std::move(mapped)});
   return label;
@@ -849,7 +872,21 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   }
 
   as_.Bind(taken_label);
-  if (params_.allow_dispatch) {
+  if (taken_pc == start_pc_ && params_.allow_in_region_loops && loop_header_label_ != nullptr) {
+    // In-region self-loop back-edge: check pending signals, then jump straight
+    // to loop_header_label_ without TranslationCache lookup or indirect Jr.
+    auto* sig_exit = as_.MakeLabel();
+    as_.Lbu(as_.t1,
+            {.base = Rv64RegisterCache::kStateReg,
+             .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))});
+    as_.Addi(as_.t1, as_.t1, -static_cast<int32_t>(kPendingSignalsPresent));
+    as_.Beqz(as_.t1, *sig_exit);
+    as_.Jal(as_.zero, *loop_header_label_);
+    as_.Bind(sig_exit);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+    EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+    as_.Jr(as_.t1);
+  } else if (params_.allow_dispatch) {
     EmitDirectDispatchReloc(taken_pc, /*check_pending_signals=*/offset <= 0);
   } else {
     EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
@@ -960,7 +997,21 @@ void LiteTranslator::CompareAndBranch(bool is_nonzero,
   }
 
   as_.Bind(taken_label);
-  if (params_.allow_dispatch) {
+  if (taken_pc == start_pc_ && params_.allow_in_region_loops && loop_header_label_ != nullptr) {
+    // In-region self-loop back-edge: check pending signals, then jump straight
+    // to loop_header_label_ without TranslationCache lookup or indirect Jr.
+    auto* sig_exit = as_.MakeLabel();
+    as_.Lbu(as_.t1,
+            {.base = Rv64RegisterCache::kStateReg,
+             .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))});
+    as_.Addi(as_.t1, as_.t1, -static_cast<int32_t>(kPendingSignalsPresent));
+    as_.Beqz(as_.t1, *sig_exit);
+    as_.Jal(as_.zero, *loop_header_label_);
+    as_.Bind(sig_exit);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+    EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+    as_.Jr(as_.t1);
+  } else if (params_.allow_dispatch) {
     EmitDirectDispatchReloc(taken_pc, /*check_pending_signals=*/offset <= 0);
   } else {
     EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
@@ -1018,7 +1069,21 @@ void LiteTranslator::TestAndBranch(bool is_nonzero, Register src, uint8_t bit, i
   }
 
   as_.Bind(taken_label);
-  if (params_.allow_dispatch) {
+  if (taken_pc == start_pc_ && params_.allow_in_region_loops && loop_header_label_ != nullptr) {
+    // In-region self-loop back-edge: check pending signals, then jump straight
+    // to loop_header_label_ without TranslationCache lookup or indirect Jr.
+    auto* sig_exit = as_.MakeLabel();
+    as_.Lbu(as_.t1,
+            {.base = Rv64RegisterCache::kStateReg,
+             .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))});
+    as_.Addi(as_.t1, as_.t1, -static_cast<int32_t>(kPendingSignalsPresent));
+    as_.Beqz(as_.t1, *sig_exit);
+    as_.Jal(as_.zero, *loop_header_label_);
+    as_.Bind(sig_exit);
+    EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+    EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+    as_.Jr(as_.t1);
+  } else if (params_.allow_dispatch) {
     EmitDirectDispatchReloc(taken_pc, /*check_pending_signals=*/offset <= 0);
   } else {
     EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);

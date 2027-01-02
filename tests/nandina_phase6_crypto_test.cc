@@ -238,24 +238,30 @@ void RunCryptoLockstep(const std::vector<uint32_t>& code,
   out_jit->pending_signals_status.store(kPendingSignalsDisabled, std::memory_order_relaxed);
   out_jit->cpu.insn_addr = start_pc;
 
-  MachineCode mc;
   LiteTranslateParams params;
   params.end_pc = end_pc;
   params.enable_reg_mapping = true;
   params.allow_dispatch = false;
-  auto [success, stop_pc] = TryLiteTranslateRegion(start_pc, &mc, params);
-  ASSERT_TRUE(success);
-  ASSERT_EQ(stop_pc, end_pc);
-  if (require_zero_interpret_bailout) {
-    EXPECT_FALSE(HasInterpretFallback(mc)) << "Crypto sequence unexpectedly fell back to InterpretInsn";
+  size_t jit_regions = 0;
+  while (out_jit->cpu.insn_addr >= start_pc && out_jit->cpu.insn_addr < end_pc &&
+         ++jit_regions <= 16) {
+    MachineCode mc;
+    const GuestAddr region_start = out_jit->cpu.insn_addr;
+    auto [success, stop_pc] = TryLiteTranslateRegion(region_start, &mc, params);
+    ASSERT_TRUE(success);
+    ASSERT_GT(stop_pc, region_start);
+    if (require_zero_interpret_bailout) {
+      EXPECT_FALSE(HasInterpretFallback(mc))
+          << "Crypto sequence unexpectedly fell back to InterpretInsn";
+    }
+
+    HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&mc);
+    ASSERT_NE(host_code, kNullHostCodeAddr);
+
+    out_jit->residence = kInsideGeneratedCode;
+    berberis_RunGeneratedCode(out_jit, AsHostCode(host_code));
+    out_jit->residence = kOutsideGeneratedCode;
   }
-
-  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(&mc);
-  ASSERT_NE(host_code, kNullHostCodeAddr);
-
-  out_jit->residence = kInsideGeneratedCode;
-  berberis_RunGeneratedCode(out_jit, AsHostCode(host_code));
-  out_jit->residence = kOutsideGeneratedCode;
 
   EXPECT_EQ(out_jit->cpu.insn_addr, out_interp->cpu.insn_addr);
   for (int i = 0; i < 32; ++i) {

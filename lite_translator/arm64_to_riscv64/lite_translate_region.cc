@@ -489,10 +489,11 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
   uint32_t insn_count = 0;
 
   for (size_t idx = 0; idx < steps.size() && !translator.is_region_end_reached();) {
-    // Only allow an early byte-budget stop when no dead-flag elision is pending
-    // across the boundary into `steps[idx]`.
-    if (insn_count > 0 && steps[idx - 1].flags_live_after &&
-        translator.ShouldStopRegion(insn_count)) {
+    // Always honor the byte-budget stop so B-type branches stay within +/-4096.
+    // Stopping when `flags_live_after == false` is safe because backward liveness
+    // guarantees the trace suffix starting at `steps[idx]` does not read NZCV
+    // before overwriting it.
+    if (insn_count > 0 && translator.ShouldStopRegion(insn_count)) {
       next_exit_pc = steps[idx].pc;
       break;
     }

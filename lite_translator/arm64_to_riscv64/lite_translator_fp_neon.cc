@@ -85,14 +85,24 @@ int FindZfaFliIndex(uint64_t bits, bool is_double) {
   return -1;
 }
 
+}  // namespace
+
 // Check whether an ARM64 SIMD/FP instruction needs FPCR == 0 (default round-to-nearest-even,
 // no FZ/DN/AH) and returns an out-of-line slowpath jump if cached_fpcr != 0.
-void EmitGuardDefaultFpcr(rv64::Assembler* as, rv64::Assembler::Label* slow_label) {
-  as->Lwu(Rv64RegisterCache::kScratchReg,
+// Once verified within the current straight-line region, subsequent FP ops skip the check;
+// deferred slow-path stubs exit cleanly if InterpretSingleInsn finishes with cached_fpcr != 0.
+void LiteTranslator::EmitGuardDefaultFpcr(Asm::Label* slow_label) {
+  if (fpcr_zero_verified_) {
+    return;
+  }
+  as_.Lwu(Rv64RegisterCache::kScratchReg,
           {.base = Rv64RegisterCache::kStateReg,
            .disp = static_cast<int32_t>(offsetof(ThreadState, cpu.cached_fpcr))});
-  as->Bnez(Rv64RegisterCache::kScratchReg, *slow_label);
+  as_.Bnez(Rv64RegisterCache::kScratchReg, *slow_label);
+  fpcr_zero_verified_ = true;
 }
+
+namespace {
 
 // Store 32-bit float from fp_reg into ThreadState::cpu.v[vd] and zero upper 96 bits.
 void EmitStoreScalarF32(rv64::Assembler* as, uint8_t vd, rv64::Assembler::FpRegister src) {
@@ -405,7 +415,7 @@ void LiteTranslator::FpIntConversion(const Decoder::FpIntConvArgs& args) {
     Register src = (args.rn == 31) ? as_.zero : GetReg(args.rn);
     auto* resume = as_.MakeLabel();
     auto* slow = AddDeferredFallback(resume);
-    EmitGuardDefaultFpcr(&as_, slow);
+    EmitGuardDefaultFpcr(slow);
 
     bool is_signed = (args.op == 0b010);
     bool is_double = (args.ftype == 0b01);
@@ -445,7 +455,7 @@ void LiteTranslator::FpIntConversion(const Decoder::FpIntConvArgs& args) {
     }
     auto* resume = as_.MakeLabel();
     auto* slow = AddDeferredFallback(resume);
-    EmitGuardDefaultFpcr(&as_, slow);
+    EmitGuardDefaultFpcr(slow);
 
     bool is_signed = (args.op == 0b000);
     bool is_double = (args.ftype == 0b01);
@@ -568,7 +578,7 @@ void LiteTranslator::FpDataProc1(const Decoder::FpDataProc1Args& args) {
       args.opcode == static_cast<uint8_t>(Op::kFcvtToOther1)) {
     auto* resume = as_.MakeLabel();
     auto* slow = AddDeferredFallback(resume);
-    EmitGuardDefaultFpcr(&as_, slow);
+    EmitGuardDefaultFpcr(slow);
 
     if (is_double) {
       as_.Fld(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
@@ -628,7 +638,7 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
   bool is_double = (args.ftype == 0b01);
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume);
-  EmitGuardDefaultFpcr(&as_, slow);
+  EmitGuardDefaultFpcr(slow);
 
   int32_t off_n = SimdRegOffset(args.rn);
   int32_t off_m = SimdRegOffset(args.rm);
@@ -700,7 +710,7 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
   bool is_double = (ftype == 0b01);
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume);
-  EmitGuardDefaultFpcr(&as_, slow);
+  EmitGuardDefaultFpcr(slow);
 
   // ARM64 -> RV64 FMA sign mapping:
   //   FMADD  (o1=0, o0=0): +Ra + Rn*Rm  -> RV64 Fmadd(Rn, Rm, Ra)
@@ -744,15 +754,18 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
 }
 
 void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
-  if ((args.ftype != 0b00 && args.ftype != 0b01) || args.signal_nans) {
+  if (args.ftype != 0b00 && args.ftype != 0b01) {
     EmitInterpreterFallback(/*ends_region=*/false);
     return;
   }
+  // For ordered operands (eq|lt|gt != 0) with default FPCR==0, FCMPE (signal_nans=true)
+  // sets the exact same NZCV flags as FCMP without raising FPSR.IOC. Unordered (NaN)
+  // operands always branch to *slow so the interpreter sets kFlagsFpUnordered and IOC.
   DiscardLazyFlags();
   bool is_double = (args.ftype == 0b01);
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume);
-  EmitGuardDefaultFpcr(&as_, slow);
+  EmitGuardDefaultFpcr(slow);
 
   if (is_double) {
     as_.Fld(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = SimdRegOffset(args.rn)});
@@ -1028,7 +1041,7 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
     }
     auto* resume = as_.MakeLabel();
     auto* slow = AddDeferredFallback(resume);
-    EmitGuardDefaultFpcr(&as_, slow);
+    EmitGuardDefaultFpcr(slow);
 
     uint8_t lane_size = is_double ? 3 : 2;
     uint8_t vl = is_double ? 2 : (args.q ? 4 : 2);
@@ -1063,14 +1076,13 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
 
     // Check if any output lane is NaN (v3 != v3 -> mask nonzero) and fall back
     // to interpreter for bit-exact ARM NaN payload propagation and FPSR.IOC.
+    // vmv.x.s at SEW=32/64 reads element 0 containing mask bits [vl-1:0], avoiding
+    // two redundant vsetivli transitions per NEON FP instruction.
     as_.VmfneVV(as_.v0, as_.v3, as_.v3);
-    // Read v0 low bits via vmv.x.s with e8 (vl=1) to check if any mask bit is set.
-    as_.Vsetivli(as_.zero, 1, Asm::Vsew::kE8);
     as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
     as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
     as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
 
-    as_.Vsetivli(as_.zero, vl, is_double ? Asm::Vsew::kE64 : Asm::Vsew::kE32);
     EmitStoreVReg(&as_, as_.v3, args.rd, lane_size, args.q);
     as_.Bind(resume);
     return;
@@ -1287,8 +1299,116 @@ void LiteTranslator::AdvSimdTableLookup(uint8_t rd,
 }
 
 // Remaining NEON families cleanly fall back per-instruction to the Tier-0 interpreter.
-void LiteTranslator::SimdModifiedImm(const Decoder::SimdModifiedImmArgs&) {
-  EmitInterpreterFallback(/*ends_region=*/false);
+namespace {
+
+uint64_t ExpandSimdModifiedImm64(uint8_t op, uint8_t cmode, uint8_t abc, uint8_t defgh) {
+  const uint8_t imm8 = static_cast<uint8_t>((abc << 5) | defgh);
+  uint64_t imm64 = 0;
+
+  if (op == 0) {
+    const uint8_t cmode_hi = cmode >> 1;
+    switch (cmode_hi) {
+      case 0b000:
+        imm64 = static_cast<uint64_t>(imm8) | (static_cast<uint64_t>(imm8) << 32);
+        break;
+      case 0b001:
+        imm64 = (static_cast<uint64_t>(imm8) << 8) | (static_cast<uint64_t>(imm8) << 40);
+        break;
+      case 0b010:
+        imm64 = (static_cast<uint64_t>(imm8) << 16) | (static_cast<uint64_t>(imm8) << 48);
+        break;
+      case 0b011:
+        imm64 = (static_cast<uint64_t>(imm8) << 24) | (static_cast<uint64_t>(imm8) << 56);
+        break;
+      case 0b100:
+        for (int i = 0; i < 4; ++i) imm64 |= static_cast<uint64_t>(imm8) << (i * 16);
+        break;
+      case 0b101:
+        for (int i = 0; i < 4; ++i) imm64 |= static_cast<uint64_t>(imm8) << (i * 16 + 8);
+        break;
+      case 0b110: {
+        const uint32_t val =
+            !(cmode & 1) ? ((static_cast<uint32_t>(imm8) << 8) | 0xFFu)
+                         : ((static_cast<uint32_t>(imm8) << 16) | 0xFFFFu);
+        imm64 = static_cast<uint64_t>(val) | (static_cast<uint64_t>(val) << 32);
+        break;
+      }
+      case 0b111:
+        if (!(cmode & 1)) {
+          for (int i = 0; i < 8; ++i) imm64 |= static_cast<uint64_t>(imm8) << (i * 8);
+        } else {
+          const uint64_t f = ExpandArmFpImm(imm8, /*is_double=*/false);
+          imm64 = f | (f << 32);
+        }
+        break;
+    }
+  } else {
+    if (cmode == 0b1110) {
+      for (int i = 0; i < 8; ++i) {
+        if (imm8 & (1u << i)) {
+          imm64 |= 0xFFULL << (i * 8);
+        }
+      }
+    } else if (cmode == 0b1111) {
+      imm64 = ExpandArmFpImm(imm8, /*is_double=*/true);
+    } else {
+      return ~ExpandSimdModifiedImm64(0, cmode, abc, defgh);
+    }
+  }
+  return imm64;
+}
+
+}  // namespace
+
+void LiteTranslator::SimdModifiedImm(const Decoder::SimdModifiedImmArgs& args) {
+  const uint8_t cmode = args.cmode;
+  const bool is_orr_bic = ((cmode & 1u) != 0) && ((cmode & 0b1100u) != 0b1100u);
+  const uint64_t imm64 = ExpandSimdModifiedImm64(is_orr_bic ? 0 : args.op,
+                                                 cmode,
+                                                 args.abc,
+                                                 args.defgh);
+  const int32_t dst_off = SimdRegOffset(args.rd);
+
+  if (!is_orr_bic) {
+    if (imm64 == 0) {
+      as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+      as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+      return;
+    }
+    ScopedTemp imm_reg(&reg_cache_);
+    as_.Li(imm_reg, static_cast<int64_t>(imm64));
+    as_.Sd(imm_reg, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+    if (args.q) {
+      as_.Sd(imm_reg, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+    } else {
+      as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+    }
+    return;
+  }
+
+  // ORR (op=0) or BIC (op=1) vector immediate read-modify-write.
+  ScopedTemp imm_reg(&reg_cache_);
+  ScopedTemp cur_reg(&reg_cache_);
+  const uint64_t eff_imm = (args.op == 0) ? imm64 : ~imm64;
+  as_.Li(imm_reg, static_cast<int64_t>(eff_imm));
+  as_.Ld(cur_reg, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+  if (args.op == 0) {
+    as_.Or(cur_reg, cur_reg, imm_reg);
+  } else {
+    as_.And(cur_reg, cur_reg, imm_reg);
+  }
+  as_.Sd(cur_reg, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+  if (args.q) {
+    as_.Ld(cur_reg, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+    if (args.op == 0) {
+      as_.Or(cur_reg, cur_reg, imm_reg);
+    } else {
+      as_.And(cur_reg, cur_reg, imm_reg);
+    }
+    as_.Sd(cur_reg, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+  } else {
+    as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+  }
 }
 void LiteTranslator::AdvSimdThreeDiff(const Decoder::AdvSimdThreeDiffArgs& args) {
   if (args.opcode == Decoder::AdvSimdThreeDiffOpcode::kPmull) {
@@ -1449,16 +1569,21 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
 
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume);
-  EmitGuardDefaultFpcr(&as_, slow);
+  EmitGuardDefaultFpcr(slow);
 
   const uint8_t lane_size = is_double ? 3 : 2;
   const uint8_t vl = is_double ? 2 : (args.q ? 4 : 2);
   const auto sew = is_double ? Asm::Vsew::kE64 : Asm::Vsew::kE32;
 
-  // Broadcast rm[index] into all lanes of v2 (load full 128-bit rm first).
-  as_.Vsetivli(as_.zero, src_vl, sew);
-  EmitLoadVReg(&as_, as_.v4, args.rm, lane_size);
-  as_.Vsetivli(as_.zero, vl, sew);
+  // Broadcast rm[index] into all lanes of v2 (load full 128-bit rm only when vl < src_vl).
+  if (src_vl != vl) {
+    as_.Vsetivli(as_.zero, src_vl, sew);
+    EmitLoadVReg(&as_, as_.v4, args.rm, lane_size);
+    as_.Vsetivli(as_.zero, vl, sew);
+  } else {
+    as_.Vsetivli(as_.zero, vl, sew);
+    EmitLoadVReg(&as_, as_.v4, args.rm, lane_size);
+  }
   as_.VrgatherVI(as_.v2, as_.v4, args.index);
   EmitLoadVReg(&as_, as_.v1, args.rn, lane_size);
 
@@ -1479,13 +1604,13 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
   }
 
   // NaN guard: fall back to interpreter for bit-exact ARM NaN payloads and FPSR.IOC.
+  // vmv.x.s at SEW=32/64 reads element 0 containing mask bits [vl-1:0], avoiding
+  // two redundant vsetivli transitions per NEON FP instruction.
   as_.VmfneVV(as_.v0, as_.v3, as_.v3);
-  as_.Vsetivli(as_.zero, 1, Asm::Vsew::kE8);
   as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
   as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
   as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
 
-  as_.Vsetivli(as_.zero, vl, sew);
   EmitStoreVReg(&as_, as_.v3, args.rd, lane_size, args.q);
   as_.Bind(resume);
 }

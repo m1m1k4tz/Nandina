@@ -120,6 +120,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   MachineCode machine_code;
   LiteTranslateParams params;
   params.enable_reg_mapping = !IsConfigFlagSet(kDisableRegMap);
+  params.allow_in_region_loops = true;
 
   DiskTranslationCache* disk_cache = DiskTranslationCache::GetInstance();
   uint32_t guest_size = 0;
