@@ -9,6 +9,7 @@
 #                                     [--perf] [--runs 3] [--width 80] [--height 50]
 #                                     [--iters 20000] [--report FILE]
 #                                     [--compare BASELINE.json] [--max-regression 15]
+#                                     [--vm-pause] [--vm-cont] [--stop-ui]
 #                                     [--timeout 1800] [--container cuttlefish]
 #                                     [--build-dir build-riscv64]
 
@@ -20,6 +21,8 @@ RESUME=0
 SKIP_BOOT=0
 BOOT_ONLY=0
 RUN_PERF=0
+VM_ACTION=""
+STOP_UI=0
 PERF_RUNS=3
 RAY_WIDTH=80
 RAY_HEIGHT=50
@@ -35,6 +38,9 @@ while [[ $# -gt 0 ]]; do
     --skip-boot) SKIP_BOOT=1; shift ;;
     --boot-only) BOOT_ONLY=1; shift ;;
     --perf) RUN_PERF=1; shift ;;
+    --vm-pause) VM_ACTION="stop"; shift ;;
+    --vm-cont) VM_ACTION="cont"; shift ;;
+    --stop-ui) STOP_UI=1; shift ;;
     --runs) PERF_RUNS="$2"; shift 2 ;;
     --width) RAY_WIDTH="$2"; shift 2 ;;
     --height) RAY_HEIGHT="$2"; shift 2 ;;
@@ -62,6 +68,46 @@ fi
 
 log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "$(date '+%H:%M:%S')" "$*" >&2; exit 1; }
+
+# Fast QMP VM pause/resume (--vm-pause / --vm-cont) to freeze/unfreeze CPU in <0.1s
+if [[ -n "${VM_ACTION}" ]]; then
+  docker exec -i "${CONTAINER}" python3 - "${VM_ACTION}" << 'PY'
+import json, socket, sys
+action = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect("/tmp/cf_avd_0/cvd-1/internal/qemu_monitor.sock")
+s.recv(4096)
+s.sendall(b'{"execute":"qmp_capabilities"}\n')
+s.recv(4096)
+s.sendall((json.dumps({"execute": action}) + "\n").encode())
+print(f"QMP {action}:", s.recv(4096).decode(errors="replace").strip())
+s.sendall(b'{"execute":"query-status"}\n')
+print("QMP status:", s.recv(4096).decode(errors="replace").strip())
+s.close()
+PY
+  exit 0
+fi
+
+# Hash-cached push: skips docker cp + adb push when sha256 already matches on guest.
+push_if_changed() {
+  local local_path="$1"
+  local remote_name="$2"
+  local local_sha remote_sha
+  if command -v shasum >/dev/null 2>&1; then
+    local_sha=$(shasum -a 256 "${local_path}" | awk '{print $1}')
+  else
+    local_sha=$(sha256sum "${local_path}" | awk '{print $1}')
+  fi
+  remote_sha=$(docker exec "${CONTAINER}" adb -s 127.0.0.1:6520 shell "sha256sum /data/local/tmp/nandina/${remote_name} 2>/dev/null | cut -d' ' -f1" | tr -d '\r\n' || true)
+  if [[ "${local_sha}" == "${remote_sha}" ]]; then
+    log "  [cache-hit] /data/local/tmp/nandina/${remote_name} unchanged (${local_sha:0:12})"
+    return 0
+  fi
+  log "  [push] ${local_path} -> /data/local/tmp/nandina/${remote_name}"
+  docker cp "${local_path}" "${CONTAINER}:/tmp/${remote_name}"
+  docker exec "${CONTAINER}" bash -lc "adb -s 127.0.0.1:6520 push /tmp/${remote_name} /data/local/tmp/nandina/${remote_name} >/dev/null && adb -s 127.0.0.1:6520 shell 'chmod +x /data/local/tmp/nandina/${remote_name}'"
+}
 
 # ---------------------------------------------------------------------------
 # Stage 0: Pre-flight checks (container running + BTF enabled in boot.img)
@@ -265,16 +311,16 @@ if [[ -n "${INTERP}" && "${INTERP}" != "/system/bin/linker64" ]]; then
   exit 0
 fi
 
-log "  Pushing ${RUNNER_BIN} and raymarcher_arm64 to /data/local/tmp/nandina/..."
-docker cp "${RUNNER_BIN}" "${CONTAINER}:/tmp/nandina_runner"
-docker cp "${BUILD_DIR}/raymarcher_arm64" "${CONTAINER}:/tmp/raymarcher_arm64"
+docker exec "${CONTAINER}" adb -s 127.0.0.1:6520 shell "mkdir -p /data/local/tmp/nandina"
+if [[ "${STOP_UI}" -eq 1 ]]; then
+  log "  Stopping Android UI daemons (--stop-ui) to free emulated CPU..."
+  docker exec "${CONTAINER}" adb -s 127.0.0.1:6520 shell "su 0 stop surfaceflinger; su 0 setprop ctl.stop bootanim" >/dev/null 2>&1 || true
+fi
+push_if_changed "${RUNNER_BIN}" "nandina_runner"
+push_if_changed "${BUILD_DIR}/raymarcher_arm64" "raymarcher_arm64"
 docker exec "${CONTAINER}" bash -lc '
   set -euo pipefail
   ADB="adb -s 127.0.0.1:6520"
-  $ADB shell "mkdir -p /data/local/tmp/nandina"
-  $ADB push /tmp/nandina_runner /data/local/tmp/nandina/nandina_runner >/dev/null
-  $ADB push /tmp/raymarcher_arm64 /data/local/tmp/nandina/raymarcher_arm64 >/dev/null
-  $ADB shell "chmod +x /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/raymarcher_arm64"
   OUT=$($ADB shell "NANDINA_MODE=lite /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/raymarcher_arm64 --checksum --width 40 --height 24" | tr -d "\r")
   echo "$OUT" | sed "s/^/  /"
   echo "$OUT" | grep -q "^CHECKSUM=" || { echo "FAIL: missing CHECKSUM in raymarcher output" >&2; exit 1; }
@@ -290,12 +336,10 @@ fi
 
 log "Stage 5: Running live performance benchmark matrix (runs=${PERF_RUNS}, ray=${RAY_WIDTH}x${RAY_HEIGHT}, iters=${BENCH_ITERS})..."
 if [[ -f "${BUILD_DIR}/raymarcher_riscv64" ]]; then
-  docker cp "${BUILD_DIR}/raymarcher_riscv64" "${CONTAINER}:/tmp/raymarcher_riscv64"
-  docker exec "${CONTAINER}" bash -lc 'adb -s 127.0.0.1:6520 push /tmp/raymarcher_riscv64 /data/local/tmp/nandina/raymarcher_riscv64 >/dev/null && adb -s 127.0.0.1:6520 shell "chmod +x /data/local/tmp/nandina/raymarcher_riscv64"'
+  push_if_changed "${BUILD_DIR}/raymarcher_riscv64" "raymarcher_riscv64"
 fi
 if [[ -f "${BUILD_DIR}/bench_rva23_arm64" ]]; then
-  docker cp "${BUILD_DIR}/bench_rva23_arm64" "${CONTAINER}:/tmp/bench_rva23_arm64"
-  docker exec "${CONTAINER}" bash -lc 'adb -s 127.0.0.1:6520 push /tmp/bench_rva23_arm64 /data/local/tmp/nandina/bench_rva23_arm64 >/dev/null && adb -s 127.0.0.1:6520 shell "chmod +x /data/local/tmp/nandina/bench_rva23_arm64"'
+  push_if_changed "${BUILD_DIR}/bench_rva23_arm64" "bench_rva23_arm64"
 fi
 
 GIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -371,7 +415,7 @@ ray_modes.extend([
     ("interpreter", f"NANDINA_MODE=interpreter /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/raymarcher_arm64 --checksum --width {ray_w} --height {ray_h}"),
     ("rva22_scalar", f"NANDINA_MODE=lite NANDINA_RVV=0 NANDINA_RVA23=0 /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/raymarcher_arm64 --checksum --width {ray_w} --height {ray_h}"),
     ("rva22_rvv", f"NANDINA_MODE=lite NANDINA_RVV=1 NANDINA_RVA23=0 /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/raymarcher_arm64 --checksum --width {ray_w} --height {ray_h}"),
-    ("rva23_rvv", f"NANDINA_MODE=lite NANDINA_RVV=1 NANDINA_RVA23=1 /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/raymarcher_arm64 --checksum --width {ray_w} --height {ray_h}"),
+    ("rva23_rvv", f"NANDINA_MODE=lite NANDINA_RVV=1 /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/raymarcher_arm64 --checksum --width {ray_w} --height {ray_h}"),
 ])
 
 print(f"\n=== Raymarcher {ray_w}x{ray_h} (median of {runs} runs on live Android 17 RISC-V64) ===")
@@ -396,7 +440,7 @@ if has_rva23_bench:
     rva23_modes = [
         ("interpreter", f"NANDINA_MODE=interpreter /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/bench_rva23_arm64 --iters {iters}"),
         ("rva22_rvv", f"NANDINA_MODE=lite NANDINA_RVV=1 NANDINA_RVA23=0 /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/bench_rva23_arm64 --iters {iters}"),
-        ("rva23_rvv", f"NANDINA_MODE=lite NANDINA_RVV=1 NANDINA_RVA23=1 /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/bench_rva23_arm64 --iters {iters}"),
+        ("rva23_rvv", f"NANDINA_MODE=lite NANDINA_RVV=1 /data/local/tmp/nandina/nandina_runner /data/local/tmp/nandina/bench_rva23_arm64 --iters {iters}"),
     ]
     print(f"\n=== RVA23 Microbenchmark (iters={iters}, median of {runs} runs) ===")
     b_chk = None
