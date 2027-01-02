@@ -327,7 +327,7 @@ TEST(LiteTranslatorRv64LockstepTest, ScalarAluAndNzcvBoundaries) {
           kArm64Ret,
       };
       init.cpu.x[30] = 0x10000ULL;
-      RunLockstepBlock(code, init);
+      RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
 
       // 32-bit equivalents.
       std::vector<uint32_t> code32 = {
@@ -414,7 +414,7 @@ TEST(LiteTranslatorRv64LockstepTest, ControlFlowBranchesAndSystemRegs) {
           EncAddSubImm(true, false, false, 2, 0, 0),
           kArm64Ret,
       };
-      RunLockstepBlock(code, init);
+      RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
     }
   }
 
@@ -689,7 +689,7 @@ TEST(LiteTranslatorRv64LockstepTest, RandomizedScalarFuzzer) {
       }
     }
     code.push_back(kArm64Ret);
-    RunLockstepBlock(code, init);
+    RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
   }
 }
 
@@ -1050,9 +1050,9 @@ TEST(LiteTranslatorRv64LockstepTest, DirectSelectFusionZicondAndFallback) {
     ASSERT_TRUE(ok);
     EXPECT_FALSE(MachineCodeContainsZicond(mc));
 
-    RunLockstepBlock(code, init);
+    RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
     init.cpu.x[0] = 30;
-    RunLockstepBlock(code, init);
+    RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
   }
 
   // 2) Zicond enabled: verify czero.{eqz,nez} codegen; execute lockstep if host CPU supports Zicond.
@@ -1070,9 +1070,9 @@ TEST(LiteTranslatorRv64LockstepTest, DirectSelectFusionZicondAndFallback) {
     EXPECT_TRUE(MachineCodeContainsZicond(mc));
 
     if (host_has_zicond) {
-      RunLockstepBlock(code, init);
+      RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
       init.cpu.x[0] = 5;
-      RunLockstepBlock(code, init);
+      RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
     }
   }
 }
@@ -1269,7 +1269,7 @@ TEST(LiteTranslatorRv64LockstepTest, BigBlockTraceMergingPreservesRegsAndLazyFla
   //   4: ADD X2, X2, #999          (skipped by B)
   //   5: CSEL X3, X2, X1, GT       (consumes lazy NZCV from idx 0 across BOTH merges!)
   //   6: RET
-  std::vector<uint32_t> code = {
+  alignas(4096) const std::array<uint32_t, 7> code = {
       EncAddSubShiftedReg(true, true, true, 0, 1, 0, 0, 31),   // 0: cmp x0, x1
       EncBranchCond(0 /*EQ*/, 4),                               // 1: b.eq -> idx 5
       EncAddSubImm(true, false, false, 10, 0, 2),               // 2: add x2, x0, #10
@@ -1308,7 +1308,7 @@ TEST(LiteTranslatorRv64LockstepTest, BigBlockTraceMergingPreservesRegsAndLazyFla
     init.cpu.x[1] = static_cast<uint64_t>(x1);
     init.cpu.x[2] = 0x55;
     init.cpu.x[30] = 0x90000ULL;
-    RunLockstepBlock(code, init);
+    RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
   }
 }
 
@@ -1354,7 +1354,7 @@ TEST(LiteTranslatorRv64LockstepTest, ZicfilpLpadGatedByCapabilities) {
     ThreadState init{};
     init.cpu.x[0] = 35;
     init.cpu.x[30] = 0x80000ULL;
-    RunLockstepBlock(code, init);
+    RunLockstepBlock(std::vector<uint32_t>(code.begin(), code.end()), init);
   }
 }
 

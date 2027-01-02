@@ -960,14 +960,15 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   }
 
   if (merge_fallthrough_) {
+    if (fused_cmp.valid && (flags_live_ || side_exit_flags_live_)) {
+      EmitMaterializePendingCompare(fused_cmp);
+      fused_cmp.valid = false;
+    }
     auto* taken_label =
         AddSideExit(taken_pc, /*check_pending_signals=*/offset <= 0, side_exit_flags_live_);
     if (fused_cmp.valid) {
-      if (!flags_live_ && !side_exit_flags_live_) {
-        EmitBranchOnCompare(fused_cmp, cond, *taken_label);
-        return;
-      }
-      EmitMaterializePendingCompare(fused_cmp);
+      EmitBranchOnCompare(fused_cmp, cond, *taken_label);
+      return;
     }
     if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
       EmitBranchOnLazyCondition(lazy_flag_op_, cond, /*invert=*/false, *taken_label);
