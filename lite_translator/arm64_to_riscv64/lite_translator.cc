@@ -137,6 +137,7 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
   pc_ = start_pc;
   extra_consumed_bytes_ = 0;
   lazy_flag_op_ = Rv64LazyFlagOp::kNone;
+  pending_cmp_.valid = false;
   is_region_end_reached_ = false;
   success_ = true;
   fpcr_zero_verified_ = false;
@@ -259,6 +260,12 @@ bool LiteTranslator::ShouldStopRegion(uint32_t insn_count) const {
 }
 
 void LiteTranslator::FinishRegion(GuestAddr next_pc) {
+  if (pending_cmp_.valid) {
+    if (!is_region_end_reached_ && flags_live_) {
+      EmitMaterializePendingCompare(pending_cmp_);
+    }
+    pending_cmp_.valid = false;
+  }
   if (!is_region_end_reached_) {
     if (!flags_live_) {
       DiscardLazyFlags();
@@ -939,9 +946,14 @@ void LiteTranslator::BranchLink(int32_t offset) {
 void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   GuestAddr taken_pc = pc_ + static_cast<int64_t>(offset);
   GuestAddr fallthrough_pc = pc_ + 4;
+  PendingCompare fused_cmp = pending_cmp_;
+  pending_cmp_.valid = false;
+
   if (cond == Condition::kAl || cond == Condition::kNv) {
     if (!flags_live_) {
       DiscardLazyFlags();
+    } else if (fused_cmp.valid) {
+      EmitMaterializePendingCompare(fused_cmp);
     }
     ExitRegion(taken_pc, /*check_pending_signals=*/offset <= 0);
     return;
@@ -950,6 +962,13 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   if (merge_fallthrough_) {
     auto* taken_label =
         AddSideExit(taken_pc, /*check_pending_signals=*/offset <= 0, side_exit_flags_live_);
+    if (fused_cmp.valid) {
+      if (!flags_live_ && !side_exit_flags_live_) {
+        EmitBranchOnCompare(fused_cmp, cond, *taken_label);
+        return;
+      }
+      EmitMaterializePendingCompare(fused_cmp);
+    }
     if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
       EmitBranchOnLazyCondition(lazy_flag_op_, cond, /*invert=*/false, *taken_label);
     } else {
@@ -964,6 +983,65 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
       (taken_pc == start_pc_ && params_.allow_in_region_loops &&
        loop_header_label_ != nullptr && !loop_entry_snapshot_.empty() &&
        reg_cache_.MatchesLoopEntry(loop_entry_snapshot_));
+
+  if (fused_cmp.valid &&
+      ((!flags_live_) || (is_loop_carried_backedge && loop_kills_flags_before_read_))) {
+    // Fast fused CMP/CMN + B.cond: branch directly on cached guest regs without
+    // writing s8/s9/s10!
+    DiscardLazyFlags();
+    auto* taken_label = as_.MakeLabel();
+    std::vector<Rv64RegisterCache::SavedEntry> loop_flush_entries;
+    if (is_loop_carried_backedge) {
+      vreg_cache_.FlushAll();
+      freg_cache_.FlushAll();
+      reg_cache_.FlushExtrasOutsideLoopEntry(loop_entry_snapshot_);
+      loop_flush_entries = reg_cache_.CaptureMappedEntries();
+    } else {
+      reg_cache_.FlushAll();
+      vreg_cache_.FlushAll();
+      freg_cache_.FlushAll();
+    }
+    EmitBranchOnCompare(fused_cmp, cond, *taken_label);
+    if (is_loop_carried_backedge) {
+      reg_cache_.EmitFlushEntries(loop_flush_entries);
+    }
+    if (params_.allow_dispatch) {
+      EmitDirectDispatchReloc(fallthrough_pc, /*check_pending_signals=*/false);
+    } else {
+      EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, fallthrough_pc);
+      EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
+    }
+    as_.Bind(taken_label);
+    if (taken_pc == start_pc_ && params_.allow_in_region_loops && loop_header_label_ != nullptr) {
+      auto* sig_exit = as_.MakeLabel();
+      as_.Lbu(as_.t1,
+              {.base = Rv64RegisterCache::kStateReg,
+               .disp = static_cast<int32_t>(offsetof(ThreadState, pending_signals_status))});
+      as_.Addi(as_.t1, as_.t1, -static_cast<int32_t>(kPendingSignalsPresent));
+      as_.Beqz(as_.t1, *sig_exit);
+      as_.Jal(as_.zero,
+              *(is_loop_carried_backedge ? loop_header_label_ : loop_preload_label_));
+      as_.Bind(sig_exit);
+      if (is_loop_carried_backedge) {
+        reg_cache_.EmitFlushEntries(loop_flush_entries);
+      }
+      EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+      EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);
+      as_.Jr(as_.t1);
+    } else if (params_.allow_dispatch) {
+      EmitDirectDispatchReloc(taken_pc, /*check_pending_signals=*/offset <= 0);
+    } else {
+      EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
+      EmitExitGeneratedCodeReloc(Rv64RegisterCache::kInsnAddrReg);
+    }
+    reg_cache_.InvalidateAll();
+    is_region_end_reached_ = true;
+    return;
+  }
+
+  if (fused_cmp.valid) {
+    EmitMaterializePendingCompare(fused_cmp);
+  }
 
   if (is_loop_carried_backedge) {
     vreg_cache_.FlushAll();

@@ -1127,6 +1127,122 @@ LiteTranslator::Register LiteTranslator::AddSubImmTags(bool /*is_sub*/,
   return rd == 31 ? GetSp() : GetReg(rd);
 }
 
+void LiteTranslator::EmitMaterializePendingCompare(const PendingCompare& cmp) {
+  Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
+  if (cmp.is_64bit) {
+    if (lhs != cmp.lhs) as_.Mv(lhs, cmp.lhs);
+    if (cmp.has_imm) {
+      as_.Li(rhs, static_cast<int64_t>(static_cast<uint64_t>(cmp.imm)));
+    } else if (rhs != cmp.rhs) {
+      as_.Mv(rhs, cmp.rhs);
+    }
+  } else {
+    if (cmp.lhs_zext32) {
+      if (lhs != cmp.lhs) as_.Mv(lhs, cmp.lhs);
+    } else {
+      EmitZext32(lhs, cmp.lhs);
+    }
+    if (cmp.has_imm) {
+      as_.Li(rhs, static_cast<int64_t>(static_cast<uint64_t>(cmp.imm)));
+    } else if (cmp.rhs_zext32) {
+      if (rhs != cmp.rhs) as_.Mv(rhs, cmp.rhs);
+    } else {
+      EmitZext32(rhs, cmp.rhs);
+    }
+  }
+  Rv64LazyFlagOp op = cmp.is_sub ? (cmp.is_64bit ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32)
+                                 : (cmp.is_64bit ? Rv64LazyFlagOp::kAdd64 : Rv64LazyFlagOp::kAdd32);
+  SetLazyFlags(op, lhs, rhs);
+}
+
+void LiteTranslator::EmitBranchOnCompare(const PendingCompare& cmp,
+                                         Condition cond,
+                                         const Asm::Label& target) {
+  if (cmp.is_sub &&
+      (cond == Condition::kEq || cond == Condition::kNe || cond == Condition::kCs ||
+       cond == Condition::kCc || cond == Condition::kHi || cond == Condition::kLs ||
+       cond == Condition::kGe || cond == Condition::kLt || cond == Condition::kGt ||
+       cond == Condition::kLe)) {
+    Register lhs = cmp.lhs;
+    Register rhs = cmp.rhs;
+    const bool is_unsigned =
+        (cond == Condition::kCs || cond == Condition::kCc || cond == Condition::kHi ||
+         cond == Condition::kLs);
+    const bool is_eq = (cond == Condition::kEq || cond == Condition::kNe);
+
+    if (cmp.has_imm) {
+      if (cmp.imm == 0) {
+        rhs = as_.zero;
+      } else {
+        rhs = Rv64RegisterCache::kScratchReg;
+        as_.Li(rhs, static_cast<int64_t>(static_cast<uint64_t>(cmp.imm)));
+      }
+    } else if (!cmp.is_64bit && !cmp.rhs_zext32 && (is_unsigned || is_eq)) {
+      rhs = Rv64RegisterCache::kScratchReg;
+      EmitZext32(rhs, cmp.rhs);
+    }
+
+    if (!cmp.is_64bit) {
+      if (is_unsigned || is_eq) {
+        if (!cmp.lhs_zext32) {
+          lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+          EmitZext32(lhs, cmp.lhs);
+        }
+      } else {
+        // Signed 32-bit compare: sign-extend into lazy scratch regs (safe since flags dead).
+        lhs = Rv64RegisterCache::kLazyFlagLhsReg;
+        EmitSext32(lhs, cmp.lhs);
+        if (cmp.has_imm) {
+          rhs = Rv64RegisterCache::kLazyFlagRhsReg;
+          as_.Li(rhs, static_cast<int64_t>(static_cast<int32_t>(cmp.imm)));
+        } else {
+          rhs = Rv64RegisterCache::kLazyFlagRhsReg;
+          EmitSext32(rhs, cmp.rhs);
+        }
+      }
+    }
+
+    switch (cond) {
+      case Condition::kEq:
+        as_.Beq(lhs, rhs, target);
+        return;
+      case Condition::kNe:
+        as_.Bne(lhs, rhs, target);
+        return;
+      case Condition::kCs:
+        as_.Bgeu(lhs, rhs, target);
+        return;
+      case Condition::kCc:
+        as_.Bltu(lhs, rhs, target);
+        return;
+      case Condition::kHi:
+        as_.Bltu(rhs, lhs, target);
+        return;
+      case Condition::kLs:
+        as_.Bgeu(rhs, lhs, target);
+        return;
+      case Condition::kGe:
+        as_.Bge(lhs, rhs, target);
+        return;
+      case Condition::kLt:
+        as_.Blt(lhs, rhs, target);
+        return;
+      case Condition::kGt:
+        as_.Blt(rhs, lhs, target);
+        return;
+      case Condition::kLe:
+        as_.Bge(rhs, lhs, target);
+        return;
+      default:
+        break;
+    }
+  }
+
+  EmitMaterializePendingCompare(cmp);
+  EmitBranchOnLazyCondition(lazy_flag_op_, cond, /*invert=*/false, target);
+}
+
 void LiteTranslator::CompareImm(bool is_64bit, Register src, uint32_t imm) {
   if (!flags_live_) {
     DiscardLazyFlags();
@@ -1137,9 +1253,29 @@ void LiteTranslator::CompareImm(bool is_64bit, Register src, uint32_t imm) {
   bool is_sub = ((insn >> 30) & 1u) != 0;
   uint32_t real_imm = is_sub ? imm : (0u - imm);
 
+  if (is_sub && params_.enable_reg_mapping && !reg_cache_.IsTemp(src) &&
+      (((pc_ + 4) & 0xfffu) != 0)) {
+    uint32_t next_insn = 0;
+    std::memcpy(&next_insn, ToHostAddr<const void>(pc_ + 4), sizeof(next_insn));
+    if ((next_insn & 0xff00'0010u) == 0x5400'0000u) {
+      pending_cmp_ = PendingCompare{
+          .valid = true,
+          .is_64bit = is_64bit,
+          .is_sub = true,
+          .has_imm = true,
+          .imm = real_imm,
+          .lhs = src,
+          .rhs = as_.zero,
+          .lhs_zext32 = reg_cache_.IsHostRegZext32(src),
+          .rhs_zext32 = true,
+      };
+      return;
+    }
+  }
+
   Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
   Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
-  if (is_64bit) {
+  if (is_64bit || reg_cache_.IsHostRegZext32(src)) {
     as_.Mv(lhs, src);
   } else {
     EmitZext32(lhs, src);
@@ -1155,14 +1291,42 @@ void LiteTranslator::CompareReg(bool is_64bit, Register src1, Register src2) {
     DiscardLazyFlags();
     return;
   }
+  if (params_.enable_reg_mapping && !reg_cache_.IsTemp(src1) && !reg_cache_.IsTemp(src2) &&
+      (((pc_ + 4) & 0xfffu) != 0)) {
+    uint32_t next_insn = 0;
+    std::memcpy(&next_insn, ToHostAddr<const void>(pc_ + 4), sizeof(next_insn));
+    if ((next_insn & 0xff00'0010u) == 0x5400'0000u) {
+      pending_cmp_ = PendingCompare{
+          .valid = true,
+          .is_64bit = is_64bit,
+          .is_sub = true,
+          .has_imm = false,
+          .imm = 0,
+          .lhs = src1,
+          .rhs = src2,
+          .lhs_zext32 = reg_cache_.IsHostRegZext32(src1),
+          .rhs_zext32 = reg_cache_.IsHostRegZext32(src2),
+      };
+      return;
+    }
+  }
+
   Register lhs = Rv64RegisterCache::kLazyFlagLhsReg;
   Register rhs = Rv64RegisterCache::kLazyFlagRhsReg;
   if (is_64bit) {
     as_.Mv(lhs, src1);
     as_.Mv(rhs, src2);
   } else {
-    EmitZext32(lhs, src1);
-    EmitZext32(rhs, src2);
+    if (reg_cache_.IsHostRegZext32(src1)) {
+      as_.Mv(lhs, src1);
+    } else {
+      EmitZext32(lhs, src1);
+    }
+    if (reg_cache_.IsHostRegZext32(src2)) {
+      as_.Mv(rhs, src2);
+    } else {
+      EmitZext32(rhs, src2);
+    }
   }
   SetLazyFlags(is_64bit ? Rv64LazyFlagOp::kSub64 : Rv64LazyFlagOp::kSub32, lhs, rhs);
 }

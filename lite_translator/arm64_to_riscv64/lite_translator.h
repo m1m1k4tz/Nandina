@@ -381,11 +381,25 @@ class LiteTranslator {
   static Condition InvertCondition(Condition cond) {
     return static_cast<Condition>(static_cast<uint8_t>(cond) ^ 1u);
   }
+  struct PendingCompare {
+    bool valid = false;
+    bool is_64bit = false;
+    bool is_sub = true;
+    bool has_imm = false;
+    uint32_t imm = 0;
+    Register lhs = Asm::zero;
+    Register rhs = Asm::zero;
+    bool lhs_zext32 = false;
+    bool rhs_zext32 = false;
+  };
+
   void SetLazyFlags(Rv64LazyFlagOp op, Register lhs, Register rhs);
   void SetLazyLogicFlags(Rv64LazyFlagOp op, Register res);
   void DiscardLazyFlags();
   void MaterializeLazyFlags();
   void EmitMaterializeLazyFlagsForOp(Rv64LazyFlagOp op);
+  void EmitMaterializePendingCompare(const PendingCompare& cmp);
+  void EmitBranchOnCompare(const PendingCompare& cmp, Condition cond, const Asm::Label& target);
   void EmitEvalCondition(Register dst, Condition cond);
   void EmitEvalLazyCondition(Register dst, Rv64LazyFlagOp op, Condition cond);
   void EmitBranchOnLazyCondition(Rv64LazyFlagOp op,
@@ -419,6 +433,7 @@ class LiteTranslator {
   bool side_exit_flags_live_ = true;
   MemOrderingTag mem_ordering_ = MemOrderingTag::kShared;
   Rv64LazyFlagOp lazy_flag_op_ = Rv64LazyFlagOp::kNone;
+  PendingCompare pending_cmp_;
   bool is_region_end_reached_ = false;
   bool success_ = true;
   bool rvv128_enabled_ = false;
