@@ -135,7 +135,8 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
                                  bool loop_kills_flags_before_read,
                                  uint32_t loop_preload_vreg_mask,
                                  uint32_t loop_preload_freg_s_mask,
-                                 uint32_t loop_preload_freg_d_mask) {
+                                 uint32_t loop_preload_freg_d_mask,
+                                 uint32_t loop_vreg_dead_at_header_mask) {
   start_pc_ = start_pc;
   pc_ = start_pc;
   extra_consumed_bytes_ = 0;
@@ -150,6 +151,7 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
   loop_entry_snapshot_.clear();
   loop_vreg_snapshot_.clear();
   loop_freg_snapshot_.clear();
+  loop_vreg_dead_at_header_mask_ = loop_vreg_dead_at_header_mask;
   estimated_epilogue_bytes_ = 256;
   deferred_fallbacks_.clear();
   recovery_stubs_.clear();
@@ -1353,11 +1355,14 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
     DiscardLazyFlags();
     auto* taken_label = as_.MakeLabel();
     std::vector<Rv64RegisterCache::SavedEntry> loop_flush_entries;
+    std::vector<Rv64VectorCache::SavedVEntry> loop_vflush_entries;
     if (is_loop_carried_backedge) {
       if (loop_vreg_snapshot_.empty()) {
         vreg_cache_.FlushAll();
       } else {
-        vreg_cache_.FlushExtrasOutsideLoopEntry(loop_vreg_snapshot_);
+        loop_vflush_entries = vreg_cache_.CaptureMappedEntries();
+        vreg_cache_.FlushExtrasOutsideLoopEntry(loop_vreg_snapshot_,
+                                                loop_vreg_dead_at_header_mask_);
       }
       if (loop_freg_snapshot_.empty()) {
         freg_cache_.FlushAll();
@@ -1374,6 +1379,9 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
     EmitBranchOnCompare(fused_cmp, cond, *taken_label);
     if (is_loop_carried_backedge) {
       reg_cache_.EmitFlushEntries(loop_flush_entries);
+      if (loop_vreg_dead_at_header_mask_ != 0) {
+        vreg_cache_.EmitFlushEntries(loop_vflush_entries);
+      }
     }
     if (params_.allow_dispatch) {
       EmitDirectDispatchReloc(fallthrough_pc, /*check_pending_signals=*/false);
@@ -1394,6 +1402,9 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
       as_.Bind(sig_exit);
       if (is_loop_carried_backedge) {
         reg_cache_.EmitFlushEntries(loop_flush_entries);
+        if (loop_vreg_dead_at_header_mask_ != 0) {
+          vreg_cache_.EmitFlushEntries(loop_vflush_entries);
+        }
       }
       EmitLoadGuestAddr(Rv64RegisterCache::kInsnAddrReg, taken_pc);
       EmitLoadHostSymbol(as_.t1, DiskRelocSymbol::kEntryExitGeneratedCode);

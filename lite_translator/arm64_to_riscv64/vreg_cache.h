@@ -227,14 +227,19 @@ class Rv64VectorCache {
     return true;
   }
 
-  // Flushes any dirty cached vector register NOT in `loop_entry`.
-  void FlushExtrasOutsideLoopEntry(const std::vector<SavedVEntry>& loop_entry) {
+  // Flushes any dirty cached vector register NOT in `loop_entry` and NOT in
+  // `dead_at_header_mask` (registers proven overwritten before read at the loop header).
+  void FlushExtrasOutsideLoopEntry(const std::vector<SavedVEntry>& loop_entry,
+                                   uint32_t dead_at_header_mask = 0) {
     if (!enabled_ || dirty_mask_ == 0) {
       return;
     }
     bool need_vtype = true;
     for (size_t i = 0; i < kNumCacheVRegs; ++i) {
       if (entries_[i].guest_v == kInvalidGuestV || !entries_[i].dirty) {
+        continue;
+      }
+      if ((dead_at_header_mask & (1u << entries_[i].guest_v)) != 0) {
         continue;
       }
       bool in_entry = false;

@@ -548,9 +548,11 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
   uint32_t loop_preload_vreg_mask = 0;
   uint32_t loop_preload_freg_s_mask = 0;
   uint32_t loop_preload_freg_d_mask = 0;
+  uint32_t loop_vreg_dead_at_header_mask = 0;
   if (loop_preload_gpr_mask != 0) {
     uint32_t v_read = 0;
     uint32_t v_written = 0;
+    uint32_t v_dead_before_read = 0;
     uint32_t f_s_read = 0;
     uint32_t f_d_read = 0;
     uint32_t f_written = 0;
@@ -578,6 +580,9 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
         uint32_t opc = (insn >> 22) & 3u;
         bool is_load = (opc == 1u) || (opc == 3u);
         if (is_load) {
+          if ((v_read & (1u << rd)) == 0) {
+            v_dead_before_read |= (1u << rd);
+          }
           v_written |= (1u << rd);
           f_written |= (1u << rd);
         } else if (size == 0u && opc == 2u) {
@@ -619,6 +624,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
     uint32_t v_ro = v_read & ~v_written;
     if (__builtin_popcount(v_ro) <= 8) {
       loop_preload_vreg_mask = v_ro;
+      loop_vreg_dead_at_header_mask = v_dead_before_read & ~v_ro;
     }
     uint32_t fs_ro = f_s_read & ~f_written & ~f_d_read & ~loop_preload_vreg_mask;
     uint32_t fd_ro = f_d_read & ~f_written & ~f_s_read & ~loop_preload_vreg_mask;
@@ -630,7 +636,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
 
   translator.StartRegion(start_pc, loop_preload_gpr_mask, loop_kills_flags_before_read,
                          loop_preload_vreg_mask, loop_preload_freg_s_mask,
-                         loop_preload_freg_d_mask);
+                         loop_preload_freg_d_mask, loop_vreg_dead_at_header_mask);
 
   GuestAddr max_pc_end = start_pc;
   GuestAddr next_exit_pc = start_pc;
