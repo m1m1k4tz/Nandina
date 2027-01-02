@@ -263,6 +263,20 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
   side_exit_flags_live_ = side_exit_flags_live;
   mem_ordering_ = mem_ordering;
   extra_consumed_bytes_ = 0;
+  hint_dst_reg_ = 31;
+  if (params_.enable_reg_mapping) {
+    uint32_t insn = 0;
+    std::memcpy(&insn, ToHostAddr<const void>(pc), sizeof(insn));
+    uint8_t rd = static_cast<uint8_t>(insn & 31u);
+    if (rd < 31u) {
+      // Logical (shifted reg), Add/Sub (shifted reg, S=0), EXTR.
+      if ((insn & 0x1f00'0000u) == 0x0a00'0000u ||  // Logical shifted reg
+          (insn & 0x3f00'0000u) == 0x0b00'0000u ||  // Add/Sub shifted reg (S=0)
+          (insn & 0x7fa0'0000u) == 0x1380'0000u) {  // EXTR
+        hint_dst_reg_ = rd;
+      }
+    }
+  }
   reg_cache_.ResetTemps();
 }
 

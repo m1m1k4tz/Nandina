@@ -1408,7 +1408,12 @@ LiteTranslator::Register LiteTranslator::LogicalShiftedReg(LogicalShiftedRegOpco
                                                            Register src2,
                                                            ShiftType shift_type,
                                                            uint8_t shift_amount) {
-  Register res = reg_cache_.AllocTemp();
+  const bool both_zext = !is_64bit && !invert && shift_amount == 0 &&
+                         reg_cache_.IsHostRegZext32(src1) &&
+                         reg_cache_.IsHostRegZext32(src2);
+  Register res = (opcode == LogicalShiftedRegOpcode::kAnds && flags_live_)
+                     ? reg_cache_.AllocTemp()
+                     : AllocAluDst();
   Register op2 = src2;
 
   if (shift_amount != 0) {
@@ -1473,8 +1478,7 @@ LiteTranslator::Register LiteTranslator::LogicalShiftedReg(LogicalShiftedRegOpco
   }
 
   if (!is_64bit) {
-    if (!invert && shift_amount == 0 && reg_cache_.IsHostRegZext32(src1) &&
-        reg_cache_.IsHostRegZext32(src2)) {
+    if (both_zext) {
       reg_cache_.MarkHostRegZext32(res);
     } else {
       EmitZext32(res, res);
@@ -1504,7 +1508,7 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
     if (set_flags) {
       DiscardLazyFlags();
     }
-    Register res = reg_cache_.AllocTemp();
+    Register res = AllocAluDst();
     if (shift_amount == 1) {
       as_.Sh1add(res, src2, src1);
     } else if (shift_amount == 2) {
@@ -1515,9 +1519,9 @@ LiteTranslator::Register LiteTranslator::AddSubShiftedReg(bool is_sub,
     return res;
   }
 
-  Register res = reg_cache_.AllocTemp();
-  Register rhs = src2;
   const bool need_flags = (set_flags && flags_live_);
+  Register res = need_flags ? reg_cache_.AllocTemp() : AllocAluDst();
+  Register rhs = src2;
   if (shift_amount == 0) {
     if (!is_64bit && need_flags && !reg_cache_.IsHostRegZext32(src2)) {
       rhs = Rv64RegisterCache::kScratchReg;
@@ -1908,6 +1912,17 @@ LiteTranslator::Register LiteTranslator::Extr(Register src_n,
                                               Register src_m,
                                               uint8_t lsb,
                                               bool is_64bit) {
+  if (src_n == src_m && lsb != 0) {
+    // ROR #lsb using Zbb directly into dst!
+    Register dst = AllocAluDst();
+    if (is_64bit) {
+      as_.Rori(dst, src_m, lsb);
+    } else {
+      as_.Roriw(dst, src_m, lsb);
+      EmitZext32(dst, dst);
+    }
+    return dst;
+  }
   Register dst = reg_cache_.AllocTemp();
   if (lsb == 0) {
     if (is_64bit) {

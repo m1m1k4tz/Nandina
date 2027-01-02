@@ -392,6 +392,15 @@ class LiteTranslator {
   void EmitZext32(Register dst, Register src);
   void EmitSext32(Register dst, Register src);
   void EmitExtendValue(Register dst, Register src, uint8_t extend_type, uint8_t shift_amount);
+  Register AllocAluDst() {
+    if (hint_dst_reg_ < 31 && params_.enable_reg_mapping &&
+        reg_cache_.IsGuestCached(hint_dst_reg_)) {
+      Register dst = reg_cache_.AcquireForWrite(hint_dst_reg_);
+      hint_dst_reg_ = 31;
+      return dst;
+    }
+    return reg_cache_.AllocTemp();
+  }
   void EmitComputeAddress(Register dst, Register base, int64_t offset);
   void EmitComputeRegAddress(Register dst,
                              Register base,
@@ -437,6 +446,7 @@ class LiteTranslator {
   GuestAddr pc_;
   LiteTranslateParams params_;
   uint32_t extra_consumed_bytes_ = 0;
+  uint8_t hint_dst_reg_ = 31;
   bool flags_live_ = true;
   bool merge_fallthrough_ = false;
   bool side_exit_flags_live_ = true;
