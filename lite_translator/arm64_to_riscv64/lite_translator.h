@@ -312,12 +312,22 @@ class LiteTranslator {
     std::vector<Rv64FpRegCache::SavedFEntry> mapped_fentries;
   };
 
+  struct PendingFpCompare {
+    bool valid = false;
+    bool is_double = false;
+    bool with_zero = false;
+    Asm::FpRegister fn = Asm::fa0;
+    Asm::FpRegister fm = Asm::fa0;
+  };
+
   struct SideExitStub {
     Asm::Label* label;
     GuestAddr target_pc;
     bool check_pending_signals;
     bool flags_live;
     Rv64LazyFlagOp lazy_flag_op;
+    bool has_pending_fp_cmp = false;
+    PendingFpCompare pending_fp_cmp{};
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
     std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
     std::vector<Rv64FpRegCache::SavedFEntry> mapped_fentries;
@@ -349,7 +359,10 @@ class LiteTranslator {
 
   // Schedule an out-of-line side-exit stub for a merged conditional branch so
   // the hot fallthrough path keeps cached GPRs and lazy NZCV intact.
-  Asm::Label* AddSideExit(GuestAddr target_pc, bool check_pending_signals, bool flags_live);
+  Asm::Label* AddSideExit(GuestAddr target_pc,
+                          bool check_pending_signals,
+                          bool flags_live,
+                          const PendingFpCompare* deferred_fp_cmp = nullptr);
 
   // Relocatable 64-bit constant pool emitters for persistent on-disk JIT cache.
   void EmitLoadHostSymbol(Register dst, DiskRelocSymbol sym);
@@ -411,14 +424,6 @@ class LiteTranslator {
   static Condition InvertCondition(Condition cond) {
     return static_cast<Condition>(static_cast<uint8_t>(cond) ^ 1u);
   }
-
-  struct PendingFpCompare {
-    bool valid = false;
-    bool is_double = false;
-    bool with_zero = false;
-    Asm::FpRegister fn = Asm::fa0;
-    Asm::FpRegister fm = Asm::fa0;
-  };
 
   void SetLazyFlags(Rv64LazyFlagOp op, Register lhs, Register rhs);
   void SetLazyLogicFlags(Rv64LazyFlagOp op, Register res);

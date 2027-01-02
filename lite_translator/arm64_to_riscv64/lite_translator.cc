@@ -744,7 +744,10 @@ void LiteTranslator::EmitDeferredStubs() {
   for (const auto& se : side_exits_) {
     as_.Bind(se.label);
     reg_cache_.ResetTemps();
-    if (se.lazy_flag_op != Rv64LazyFlagOp::kNone) {
+    if (se.has_pending_fp_cmp && se.flags_live) {
+      EmitMaterializePendingFpCompare(se.pending_fp_cmp);
+      EmitMaterializeLazyFlagsForOp(Rv64LazyFlagOp::kFpOrd);
+    } else if (se.lazy_flag_op != Rv64LazyFlagOp::kNone) {
       if (se.flags_live) {
         EmitMaterializeLazyFlagsForOp(se.lazy_flag_op);
       } else {
@@ -856,7 +859,8 @@ LiteTranslator::Asm::Label* LiteTranslator::MakeRecoveryLabel() {
 
 LiteTranslator::Asm::Label* LiteTranslator::AddSideExit(GuestAddr target_pc,
                                                         bool check_pending_signals,
-                                                        bool flags_live) {
+                                                        bool flags_live,
+                                                        const PendingFpCompare* deferred_fp_cmp) {
   auto* label = as_.MakeLabel();
   auto mapped = reg_cache_.CaptureMappedEntries();
   auto vmapped = vreg_cache_.CaptureMappedEntries();
@@ -869,17 +873,24 @@ LiteTranslator::Asm::Label* LiteTranslator::AddSideExit(GuestAddr target_pc,
   for (const auto& e : vmapped) {
     if (e.dirty) ++dirty_v;
   }
+  const bool has_fp_cmp = (deferred_fp_cmp != nullptr && deferred_fp_cmp->valid);
   estimated_epilogue_bytes_ +=
       96 + mapped.size() * 4 + dirty_v * 8 + dirty_f * 12 +
-      (flags_live && lazy_flag_op_ != Rv64LazyFlagOp::kNone ? 144 : 0);
-  side_exits_.push_back(SideExitStub{label,
-                                     target_pc,
-                                     check_pending_signals,
-                                     flags_live,
-                                     lazy_flag_op_,
-                                     std::move(mapped),
-                                     std::move(vmapped),
-                                     std::move(fmapped)});
+      (flags_live && (lazy_flag_op_ != Rv64LazyFlagOp::kNone || has_fp_cmp) ? 144 : 0);
+  SideExitStub stub;
+  stub.label = label;
+  stub.target_pc = target_pc;
+  stub.check_pending_signals = check_pending_signals;
+  stub.flags_live = flags_live;
+  stub.lazy_flag_op = lazy_flag_op_;
+  if (has_fp_cmp) {
+    stub.has_pending_fp_cmp = true;
+    stub.pending_fp_cmp = *deferred_fp_cmp;
+  }
+  stub.mapped_entries = std::move(mapped);
+  stub.mapped_ventries = std::move(vmapped);
+  stub.mapped_fentries = std::move(fmapped);
+  side_exits_.push_back(std::move(stub));
   return label;
 }
 
@@ -1350,12 +1361,14 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   }
 
   if (fused_fp_cmp.valid && merge_fallthrough_) {
-    if (flags_live_ || side_exit_flags_live_) {
+    if (flags_live_) {
       EmitMaterializePendingFpCompare(fused_fp_cmp);
       fused_fp_cmp.valid = false;
     } else {
-      auto* taken_label =
-          AddSideExit(taken_pc, /*check_pending_signals=*/offset <= 0, /*flags_live=*/false);
+      // Defer NZCV materialization into the cold side-exit stub so the hot
+      // fallthrough path executes only 1 feq/flt + 1 beqz/bnez (strict ABI-safe!).
+      auto* taken_label = AddSideExit(
+          taken_pc, /*check_pending_signals=*/offset <= 0, side_exit_flags_live_, &fused_fp_cmp);
       EmitBranchOnFpCompare(fused_fp_cmp, cond, *taken_label);
       return;
     }
