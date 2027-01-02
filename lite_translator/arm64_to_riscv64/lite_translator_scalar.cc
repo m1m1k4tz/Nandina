@@ -2239,24 +2239,32 @@ void LiteTranslator::LoadPair(LoadStoreSize size,
                               uint8_t rt2,
                               uint8_t scale,
                               bool is_signed) {
-  Register addr = Rv64RegisterCache::kScratchReg;
-  EmitComputeAddress(addr, base, offset);
+  Register addr = base;
+  int32_t disp0 = 0;
+  int32_t disp1 = static_cast<int32_t>(scale);
+  if (offset >= -2048 && offset + static_cast<int64_t>(scale) <= 2047) {
+    disp0 = static_cast<int32_t>(offset);
+    disp1 = static_cast<int32_t>(offset + scale);
+  } else {
+    addr = Rv64RegisterCache::kScratchReg;
+    EmitComputeAddress(addr, base, offset);
+  }
 
   ScopedTemp v1(&reg_cache_);
   ScopedTemp v2(&reg_cache_);
   as_.SetRecoveryPoint(MakeRecoveryLabel());
   if (size == LoadStoreSize::k64bit) {
-    as_.Ld(v1, {.base = addr, .disp = 0});
+    as_.Ld(v1, {.base = addr, .disp = disp0});
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    as_.Ld(v2, {.base = addr, .disp = static_cast<int32_t>(scale)});
+    as_.Ld(v2, {.base = addr, .disp = disp1});
   } else if (is_signed) {
-    as_.Lw(v1, {.base = addr, .disp = 0});
+    as_.Lw(v1, {.base = addr, .disp = disp0});
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    as_.Lw(v2, {.base = addr, .disp = static_cast<int32_t>(scale)});
+    as_.Lw(v2, {.base = addr, .disp = disp1});
   } else {
-    as_.Lwu(v1, {.base = addr, .disp = 0});
+    as_.Lwu(v1, {.base = addr, .disp = disp0});
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    as_.Lwu(v2, {.base = addr, .disp = static_cast<int32_t>(scale)});
+    as_.Lwu(v2, {.base = addr, .disp = disp1});
   }
 
   if (rt1 != 31) {
@@ -2273,18 +2281,26 @@ void LiteTranslator::StorePair(LoadStoreSize size,
                                Register data1,
                                Register data2,
                                uint8_t scale) {
-  Register addr = Rv64RegisterCache::kScratchReg;
-  EmitComputeAddress(addr, base, offset);
+  Register addr = base;
+  int32_t disp0 = 0;
+  int32_t disp1 = static_cast<int32_t>(scale);
+  if (offset >= -2048 && offset + static_cast<int64_t>(scale) <= 2047) {
+    disp0 = static_cast<int32_t>(offset);
+    disp1 = static_cast<int32_t>(offset + scale);
+  } else {
+    addr = Rv64RegisterCache::kScratchReg;
+    EmitComputeAddress(addr, base, offset);
+  }
 
   as_.SetRecoveryPoint(MakeRecoveryLabel());
   if (size == LoadStoreSize::k64bit) {
-    as_.Sd(data1, {.base = addr, .disp = 0});
+    as_.Sd(data1, {.base = addr, .disp = disp0});
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    as_.Sd(data2, {.base = addr, .disp = static_cast<int32_t>(scale)});
+    as_.Sd(data2, {.base = addr, .disp = disp1});
   } else {
-    as_.Sw(data1, {.base = addr, .disp = 0});
+    as_.Sw(data1, {.base = addr, .disp = disp0});
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    as_.Sw(data2, {.base = addr, .disp = static_cast<int32_t>(scale)});
+    as_.Sw(data2, {.base = addr, .disp = disp1});
   }
 }
 

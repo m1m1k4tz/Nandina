@@ -215,9 +215,56 @@ void EmitMirrorVxsatToFpsrQc(rv64::Assembler* as, rv64::Assembler::Register tmp)
 // ---- SIMD / FP memory operations (with SIGSEGV recovery points) ----
 
 void LiteTranslator::SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args, Register base) {
+  int32_t voff = SimdRegOffset(args.rt);
+  const bool imm_fits = (args.offset >= -2048 && args.offset <= 2047);
+
+  // Fast scalar FP cached paths (use direct 12-bit disp, zero mv/addi/fmv!).
+  if ((args.size == SimdLoadStoreSize::k32bit || args.size == SimdLoadStoreSize::k64bit) &&
+      freg_cache_.enabled()) {
+    const bool is_double = (args.size == SimdLoadStoreSize::k64bit);
+    if (args.is_store) {
+      Asm::FpRegister fs = kFpTmp0;
+      if (freg_cache_.TryGetCached(args.rt, is_double, &fs)) {
+        Register addr = base;
+        int32_t disp = 0;
+        if (imm_fits) {
+          disp = static_cast<int32_t>(args.offset);
+        } else {
+          addr = Rv64RegisterCache::kScratchReg;
+          EmitComputeAddress(addr, base, args.offset);
+        }
+        as_.SetRecoveryPoint(MakeRecoveryLabel());
+        if (is_double) {
+          as_.Fsd(fs, {.base = addr, .disp = disp});
+        } else {
+          as_.Fsw(fs, {.base = addr, .disp = disp});
+        }
+        return;
+      }
+    } else {
+      vreg_cache_.InvalidateReg(args.rt);
+      auto fd = freg_cache_.ReserveForWrite(args.rt, is_double);
+      Register addr = base;
+      int32_t disp = 0;
+      if (imm_fits) {
+        disp = static_cast<int32_t>(args.offset);
+      } else {
+        addr = Rv64RegisterCache::kScratchReg;
+        EmitComputeAddress(addr, base, args.offset);
+      }
+      as_.SetRecoveryPoint(MakeRecoveryLabel());
+      if (is_double) {
+        as_.Fld(fd, {.base = addr, .disp = disp});
+      } else {
+        as_.Flw(fd, {.base = addr, .disp = disp});
+      }
+      freg_cache_.MarkDirty(args.rt);
+      return;
+    }
+  }
+
   ScopedTemp addr(&reg_cache_);
   EmitComputeAddress(addr, base, args.offset);
-  int32_t voff = SimdRegOffset(args.rt);
 
   if (args.is_store) {
     if (args.size == SimdLoadStoreSize::k128bit && vreg_cache_.enabled()) {
@@ -227,20 +274,6 @@ void LiteTranslator::SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args,
         vreg_cache_.EnsureVtype(2, Asm::Vsew::kE64);
         as_.SetRecoveryPoint(MakeRecoveryLabel());
         as_.Vse64V(Rv64VectorCache::SlotVReg(static_cast<size_t>(slot)), addr);
-        return;
-      }
-    }
-    if ((args.size == SimdLoadStoreSize::k32bit || args.size == SimdLoadStoreSize::k64bit) &&
-        freg_cache_.enabled()) {
-      bool is_double = (args.size == SimdLoadStoreSize::k64bit);
-      Asm::FpRegister fs = kFpTmp0;
-      if (freg_cache_.TryGetCached(args.rt, is_double, &fs)) {
-        as_.SetRecoveryPoint(MakeRecoveryLabel());
-        if (is_double) {
-          as_.Fsd(fs, {.base = addr, .disp = 0});
-        } else {
-          as_.Fsw(fs, {.base = addr, .disp = 0});
-        }
         return;
       }
     }
@@ -286,26 +319,10 @@ void LiteTranslator::SimdLoadStoreImm(const Decoder::SimdLoadStoreImmArgs& args,
   if (args.size == SimdLoadStoreSize::k128bit && vreg_cache_.enabled()) {
     freg_cache_.InvalidateReg(args.rt);
     vreg_cache_.EnsureVtype(2, Asm::Vsew::kE64);
+    auto dst_v = vreg_cache_.ReserveForWrite128(args.rt, /*elem_size_log2=*/3);
     as_.SetRecoveryPoint(MakeRecoveryLabel());
-    as_.Vle64V(as_.v1, addr);
-    auto dst_v = vreg_cache_.AcquireForWrite128(args.rt, /*elem_size_log2=*/3);
-    as_.VmvVV(dst_v, as_.v1);
-    return;
-  }
-  if ((args.size == SimdLoadStoreSize::k32bit || args.size == SimdLoadStoreSize::k64bit) &&
-      freg_cache_.enabled()) {
-    bool is_double = (args.size == SimdLoadStoreSize::k64bit);
-    vreg_cache_.InvalidateReg(args.rt);
-    as_.SetRecoveryPoint(MakeRecoveryLabel());
-    if (is_double) {
-      as_.Fld(kFpTmp0, {.base = addr, .disp = 0});
-      auto fd = freg_cache_.AcquireForWrite(args.rt, true);
-      as_.FmvD(fd, kFpTmp0);
-    } else {
-      as_.Flw(kFpTmp0, {.base = addr, .disp = 0});
-      auto fd = freg_cache_.AcquireForWrite(args.rt, false);
-      as_.FmvS(fd, kFpTmp0);
-    }
+    as_.Vle64V(dst_v, addr);
+    vreg_cache_.MarkDirty(args.rt);
     return;
   }
   vreg_cache_.InvalidateReg(args.rt);
@@ -966,15 +983,47 @@ void LiteTranslator::FpCondSelect(uint8_t rd,
   vreg_cache_.FlushReg(rn);
   vreg_cache_.FlushReg(rm);
   vreg_cache_.InvalidateReg(rd);
+  const bool is_double = (ftype == 0b01);
+
+  if (freg_cache_.enabled()) {
+    auto fn = freg_cache_.GetForRead(rn, is_double, rm, rd);
+    auto fm = freg_cache_.GetForRead(rm, is_double, rn, rd);
+    auto fd = freg_cache_.AcquireForWrite(rd, is_double, rn, rm);
+    auto* take_false = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
+      EmitBranchOnLazyCondition(lazy_flag_op_, cond, /*invert=*/true, *take_false);
+    } else {
+      ScopedTemp cond_val(&reg_cache_);
+      EmitEvalCondition(cond_val, cond);
+      as_.Beqz(cond_val, *take_false);
+    }
+    if (fd != fn) {
+      if (is_double) as_.FmvD(fd, fn);
+      else as_.FmvS(fd, fn);
+    }
+    as_.Jal(as_.zero, *done);
+    as_.Bind(take_false);
+    if (fd != fm) {
+      if (is_double) as_.FmvD(fd, fm);
+      else as_.FmvS(fd, fm);
+    }
+    as_.Bind(done);
+    return;
+  }
+
   freg_cache_.FlushReg(rn);
   freg_cache_.FlushReg(rm);
   freg_cache_.InvalidateReg(rd);
-  bool is_double = (ftype == 0b01);
   auto* take_false = as_.MakeLabel();
   auto* done = as_.MakeLabel();
   ScopedTemp cond_val(&reg_cache_);
-  EmitEvalCondition(cond_val, cond);
-  as_.Beqz(cond_val, *take_false);
+  if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
+    EmitBranchOnLazyCondition(lazy_flag_op_, cond, /*invert=*/true, *take_false);
+  } else {
+    EmitEvalCondition(cond_val, cond);
+    as_.Beqz(cond_val, *take_false);
+  }
 
   int32_t dst_off = SimdRegOffset(rd);
   if (is_double) {
