@@ -1066,6 +1066,115 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
   }
 }
 
+void LiteTranslator::EmitMaterializePendingFpCompare(const PendingFpCompare& cmp) {
+  Asm::FpRegister fm = cmp.fm;
+  if (cmp.with_zero) {
+    fm = kFpTmp1;
+    if (cmp.is_double) {
+      as_.FmvDX(fm, as_.zero);
+    } else {
+      as_.FmvWX(fm, as_.zero);
+    }
+  }
+  Register lt = Rv64RegisterCache::kLazyFlagLhsReg;
+  Register eq = Rv64RegisterCache::kLazyFlagRhsReg;
+  Register gt = Rv64RegisterCache::kScratchReg;
+  if (cmp.is_double) {
+    as_.FeqD(eq, cmp.fn, fm);
+    as_.FltD(lt, cmp.fn, fm);
+    as_.FltD(gt, fm, cmp.fn);
+  } else {
+    as_.FeqS(eq, cmp.fn, fm);
+    as_.FltS(lt, cmp.fn, fm);
+    as_.FltS(gt, fm, cmp.fn);
+  }
+  as_.Li(Rv64RegisterCache::kLazyFlagOpReg, static_cast<int64_t>(Rv64LazyFlagOp::kFpOrd));
+  lazy_flag_op_ = Rv64LazyFlagOp::kFpOrd;
+}
+
+void LiteTranslator::EmitBranchOnFpCompare(const PendingFpCompare& cmp,
+                                           Condition cond,
+                                           const Asm::Label& target) {
+  Asm::FpRegister fn = cmp.fn;
+  Asm::FpRegister fm = cmp.fm;
+  if (cmp.with_zero) {
+    fm = kFpTmp1;
+    if (cmp.is_double) {
+      as_.FmvDX(fm, as_.zero);
+    } else {
+      as_.FmvWX(fm, as_.zero);
+    }
+  }
+  Register scr = Rv64RegisterCache::kScratchReg;
+  auto emit_eq = [&](Asm::FpRegister a, Asm::FpRegister b) {
+    if (cmp.is_double) as_.FeqD(scr, a, b);
+    else as_.FeqS(scr, a, b);
+  };
+  auto emit_lt = [&](Asm::FpRegister a, Asm::FpRegister b) {
+    if (cmp.is_double) as_.FltD(scr, a, b);
+    else as_.FltS(scr, a, b);
+  };
+  switch (cond) {
+    case Condition::kEq:
+      emit_eq(fn, fm);
+      as_.Bnez(scr, target);
+      return;
+    case Condition::kNe:
+      emit_eq(fn, fm);
+      as_.Beqz(scr, target);
+      return;
+    case Condition::kMi:
+    case Condition::kLt:
+    case Condition::kCc:
+      emit_lt(fn, fm);
+      as_.Bnez(scr, target);
+      return;
+    case Condition::kPl:
+    case Condition::kGe:
+    case Condition::kCs:
+      emit_lt(fn, fm);
+      as_.Beqz(scr, target);
+      return;
+    case Condition::kGt:
+    case Condition::kHi:
+      emit_lt(fm, fn);
+      as_.Bnez(scr, target);
+      return;
+    case Condition::kLe:
+    case Condition::kLs:
+      emit_lt(fm, fn);
+      as_.Beqz(scr, target);
+      return;
+    case Condition::kVs:
+    case Condition::kVc: {
+      // Unordered iff !(eq | lt | gt).
+      Register t0 = Rv64RegisterCache::kLazyFlagLhsReg;
+      Register t1 = Rv64RegisterCache::kLazyFlagRhsReg;
+      if (cmp.is_double) {
+        as_.FeqD(t0, fn, fm);
+        as_.FltD(t1, fn, fm);
+        as_.FltD(scr, fm, fn);
+      } else {
+        as_.FeqS(t0, fn, fm);
+        as_.FltS(t1, fn, fm);
+        as_.FltS(scr, fm, fn);
+      }
+      as_.Or(scr, scr, t0);
+      as_.Or(scr, scr, t1);
+      if (cond == Condition::kVs) {
+        as_.Beqz(scr, target);
+      } else {
+        as_.Bnez(scr, target);
+      }
+      return;
+    }
+    case Condition::kAl:
+    case Condition::kNv:
+      as_.Jal(as_.zero, target);
+      return;
+  }
+}
+
 void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
   if (args.ftype != 0b00 && args.ftype != 0b01) {
     EmitInterpreterFallback(/*ends_region=*/false);
@@ -1081,6 +1190,7 @@ void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
   DiscardLazyFlags();
   bool is_double = (args.ftype == 0b01);
   const bool use_fcache = freg_cache_.enabled();
+  const bool strict_nan = StrictFpNanGuardsEnabled();
   Asm::FpRegister fn = kFpTmp0;
   Asm::FpRegister fm = kFpTmp1;
   if (use_fcache) {
@@ -1088,6 +1198,16 @@ void LiteTranslator::FpCompare(const Decoder::FpCompareArgs& args) {
     if (!args.with_zero) {
       fm = freg_cache_.GetForRead(args.rm, is_double, args.rn);
     }
+  }
+  // Fast fusion path: defer FCMP/FCMPE directly into the immediately following B.cond
+  // (1 RV64 feq/flt + 1 beqz/bnez, exact for all IEEE-754 inputs including NaN!).
+  if (use_fcache && !strict_nan && next_insn_is_bcond_) {
+    pending_fp_cmp_.valid = true;
+    pending_fp_cmp_.is_double = is_double;
+    pending_fp_cmp_.with_zero = args.with_zero;
+    pending_fp_cmp_.fn = fn;
+    pending_fp_cmp_.fm = fm;
+    return;
   }
   auto* resume = as_.MakeLabel();
   auto* slow = AddDeferredFallback(resume, /*exit_after_interpret=*/true);

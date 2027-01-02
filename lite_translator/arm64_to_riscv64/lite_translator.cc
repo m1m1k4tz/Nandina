@@ -142,6 +142,7 @@ void LiteTranslator::StartRegion(GuestAddr start_pc,
   extra_consumed_bytes_ = 0;
   lazy_flag_op_ = Rv64LazyFlagOp::kNone;
   pending_cmp_.valid = false;
+  pending_fp_cmp_.valid = false;
   is_region_end_reached_ = false;
   success_ = true;
   fpcr_zero_verified_ = false;
@@ -266,6 +267,7 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
   mem_ordering_ = mem_ordering;
   extra_consumed_bytes_ = 0;
   hint_dst_reg_ = 31;
+  next_insn_is_bcond_ = false;
   if (params_.enable_reg_mapping) {
     uint32_t insn = 0;
     std::memcpy(&insn, ToHostAddr<const void>(pc), sizeof(insn));
@@ -276,6 +278,14 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
           (insn & 0x3f00'0000u) == 0x0b00'0000u ||  // Add/Sub shifted reg (S=0)
           (insn & 0x7fa0'0000u) == 0x1380'0000u) {  // EXTR
         hint_dst_reg_ = rd;
+      }
+    }
+    if ((insn & 0x5f20'fc00u) == 0x1e20'2000u && pc + 8 <= params_.end_pc &&
+        ((pc + 4) & ~GuestAddr{0xfff}) == (pc & ~GuestAddr{0xfff})) {
+      uint32_t next_insn = 0;
+      std::memcpy(&next_insn, ToHostAddr<const void>(pc + 4), sizeof(next_insn));
+      if ((next_insn & 0xff00'0010u) == 0x5400'0000u && (next_insn & 0xfu) < 14u) {
+        next_insn_is_bcond_ = true;
       }
     }
   }
@@ -302,6 +312,12 @@ bool LiteTranslator::ShouldStopRegion(uint32_t insn_count) const {
 }
 
 void LiteTranslator::FinishRegion(GuestAddr next_pc) {
+  if (pending_fp_cmp_.valid) {
+    if (!is_region_end_reached_ && flags_live_) {
+      EmitMaterializePendingFpCompare(pending_fp_cmp_);
+    }
+    pending_fp_cmp_.valid = false;
+  }
   if (pending_cmp_.valid) {
     if (!is_region_end_reached_ && flags_live_) {
       EmitMaterializePendingCompare(pending_cmp_);
@@ -1318,15 +1334,33 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   GuestAddr fallthrough_pc = pc_ + 4;
   PendingCompare fused_cmp = pending_cmp_;
   pending_cmp_.valid = false;
+  PendingFpCompare fused_fp_cmp = pending_fp_cmp_;
+  pending_fp_cmp_.valid = false;
 
   if (cond == Condition::kAl || cond == Condition::kNv) {
     if (!flags_live_) {
       DiscardLazyFlags();
+    } else if (fused_fp_cmp.valid) {
+      EmitMaterializePendingFpCompare(fused_fp_cmp);
     } else if (fused_cmp.valid) {
       EmitMaterializePendingCompare(fused_cmp);
     }
     ExitRegion(taken_pc, /*check_pending_signals=*/offset <= 0);
     return;
+  }
+
+  if (fused_fp_cmp.valid && merge_fallthrough_) {
+    if (flags_live_ || side_exit_flags_live_) {
+      EmitMaterializePendingFpCompare(fused_fp_cmp);
+      fused_fp_cmp.valid = false;
+    } else {
+      auto* taken_label =
+          AddSideExit(taken_pc, /*check_pending_signals=*/offset <= 0, /*flags_live=*/false);
+      EmitBranchOnFpCompare(fused_fp_cmp, cond, *taken_label);
+      return;
+    }
+  } else if (fused_fp_cmp.valid) {
+    EmitMaterializePendingFpCompare(fused_fp_cmp);
   }
 
   if (merge_fallthrough_ &&
