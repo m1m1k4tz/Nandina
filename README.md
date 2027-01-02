@@ -174,6 +174,71 @@ Measured on `qemu-riscv64-static` (`rv64,v=true,vlen=128,zba=true,zbb=true`, `80
 
 ---
 
+## Android 17 RISC-V64 Cuttlefish E2E Runtime Verification & Performance Benchmarking
+
+Nandina includes an end-to-end runtime verification and performance harness ([`tools/e2e_cuttlefish_riscv64.sh`](tools/e2e_cuttlefish_riscv64.sh)) validated against a live **Android 17 (`aosp_cf_riscv64_phone`)** Cuttlefish VM running in Docker (`cuttlefish`, ADB forwarded on `1555 -> 6520`, WebRTC on `8443`).
+
+### Key Findings from Live Android 17 RISC-V64 Boot & Runtime Verification
+
+1. **Real BPF/BTF Support (No `super.img` / `bpfloader` Workarounds):**
+   - Stock `aosp_cf_riscv64_phone` (`6.19.0-mainline-g365b87b792fe-ab15017353`) ships with `# CONFIG_DEBUG_INFO_BTF is not set`, causing `NetBpfLoad` to reject `/apex/com.android.tethering/etc/bpf/mainline/netd@funcs.o` (`ingress_stats_7_12_75_26q2` calls `find_accecn_options_offset(struct __sk_buff *)`, failing with `btf_vmlinux is malformed` / `R1 type=ctx expected=fp` and triggering `reboot,bpfloader-failed`).
+   - **Proper Fix:** Cross-compile `kernel/common` at the exact commit (`365b87b792fe`) from `boot.img`'s embedded `IKCONFIG` with `CONFIG_DEBUG_INFO_BTF=y` and **`CONFIG_DEBUG_INFO_BTF_MODULES=n`** (critical: enabling `DEBUG_INFO_BTF_MODULES` alters `struct module` and breaks `module_layout` for prebuilt `vendor_boot`/`vendor_dlkm` `.ko` modules), and repack `boot.img` with `mkbootimg --header_version 4` + `avbtool add_hash_footer --partition_size 67108864`. With `/sys/kernel/btf/vmlinux` (5.9 MB) present, `NetBpfLoad` loads `netd@funcs.o` cleanly and `bpfloader` exits `0` on an unmodified `super.img`.
+2. **QEMU 10.2.90 RVA23 Extensions Required by Android 17 `zygote64`:**
+   - Android 17's `libcrypto_httpengine.so` (`keccak_f_x2`) executes `vror.vi` (`Zvbb`/`Zvkb`), causing `zygote64` to `SIGILL` if Cuttlefish launches QEMU with only baseline `-cpu rv64,v=true,elen=64,vlen=128,zba=true,zbb=true,zbs=true`.
+   - Appending `,zvbb=true,zvkb=true,zicond=true,zfa=true,zalasr=true` on Cuttlefish's QEMU 10.2.90 resolves the `zygote64` crash and enables full live hardware RVA23 execution for Nandina inside Android 17.
+3. **Static RV64 Runner for Android Bionic:**
+   - Standalone glibc-linked `nandina_program_runner_arm64` (`PT_INTERP=/lib/ld-linux-riscv64-lp64d.so.1`) cannot execute directly under Android's Bionic linker (`/system/bin/linker64`). Build `nandina_program_runner_arm64_static` (`-static`) alongside `raymarcher_riscv64` (native RV64 baseline) and `bench_rva23_arm64` for zero-dependency execution under `/data/local/tmp/nandina/`.
+4. **Operational Gotchas:**
+   - Use `/cvd/start_riscv.sh` (`--resume=false`) only for cold boots or after image/kernel changes; use `--resume` (`/cvd/resume_riscv.sh`, `--resume=true`) once `/data` is initialized for much faster boots.
+   - Avoid `adb root` over TCP `127.0.0.1:6520` (restarting `adbd` can leave it stuck `offline` under RISC-V TCG emulation); use `adb -s 127.0.0.1:6520 shell "su 0 ..."` for root checks (`/sys/kernel/btf/vmlinux`, `bpf.progs_loaded`, `/sys/fs/bpf/`).
+   - Never combine `pkill -f` and a launch command in the same `docker exec` subshell; tear down stale processes in a separate Python `/proc` pass and always pass `-i` to `docker exec` for heredocs.
+
+### Running Automated E2E Verification & Performance Benchmarks
+
+```bash
+# Build static runner, native RV64 baseline, and ARM64 benchmarks:
+cmake --build build-riscv64 --target \
+  nandina_program_runner_arm64_static raymarcher_riscv64 raymarcher_arm64_target bench_rva23_arm64_target -j$(nproc)
+
+# Cold-boot Cuttlefish RISC-V64 and verify all E2E gates (BTF, NetBpfLoad, sys.boot_completed, live BPF, Nandina E2E):
+./tools/e2e_cuttlefish_riscv64.sh --timeout 1800
+
+# Fast-resume an existing instance:
+./tools/e2e_cuttlefish_riscv64.sh --resume --timeout 1800
+
+# Run full performance matrix + JSON report & optional regression gate against an already-booted VM:
+./tools/e2e_cuttlefish_riscv64.sh --skip-boot --perf --runs 3 --width 60 --height 36 --iters 10000 \
+  --report build-riscv64/perf_report.json
+# Optional regression check:
+# ./tools/e2e_cuttlefish_riscv64.sh --skip-boot --perf --compare baseline.json --max-regression 15
+```
+
+### Live Android 17 RISC-V64 Performance Results (QEMU 10.2.90 RVA23, 6 vCPUs)
+
+#### RVA23 Microbenchmark ([`examples/bench_rva23_arm64.cc`](examples/bench_rva23_arm64.cc), `iters=10000`, median of 3 runs)
+Bit-exact checksum `ab79b0729a9e762d` across all modes:
+
+| Kernel / Total | `interpreter` | `rva22_rvv` | `rva23_rvv` | RVA23 vs. RVA22 |
+|---|---:|---:|---:|---:|
+| `zicond_csel` (`CSEL`/`CSINC`/`CSINV`/`CSNEG`) | 164.35 ms | 108.89 ms | **76.08 ms** | **1.43×** |
+| `zalasr_ldar_stlr` (`LDAR*`/`STLR*`) | 154.28 ms | 46.22 ms | 77.05 ms | 0.60× *(QEMU TCG atomic helper overhead)* |
+| `zfa_fmov_fjcvtzs` (`FMOV #imm` + `FJCVTZS`) | 2,390.16 ms | 749.38 ms | **375.01 ms** | **2.00×** |
+| `zvbb_neon_bitmanip` (`RBIT`/`CNT`/`CLZ`/`BIC`/`REV*`) | 612.60 ms | 525.86 ms | **247.83 ms** | **2.12×** |
+| **Total** | **3,383.65 ms** | **1,502.92 ms** | **698.51 ms** | **2.15×** (**4.84×** vs. Tier-0) |
+
+#### Raymarcher `60x36` ([`examples/raymarcher_arm64.cc`](examples/raymarcher_arm64.cc), median of 3 runs)
+Bit-exact checksum `339b45295a73e903` across all 5 modes (including native RV64):
+
+| Mode | Median | Min | Speedup vs. Tier-0 |
+|---|---:|---:|---:|
+| `native_riscv64` (`raymarcher_riscv64`) | 215.76 ms | 166.32 ms | *(native baseline)* |
+| `interpreter` (`NANDINA_MODE=interpreter`) | 20,794.46 ms | 17,151.78 ms | 1.00× |
+| `rva22_scalar` (`RVV=0, RVA23=0`) | 6,421.02 ms | 4,736.70 ms | 3.24× |
+| `rva22_rvv` (`RVV=1, RVA23=0`) | 4,799.49 ms | 4,088.16 ms | 4.33× |
+| `rva23_rvv` (`RVV=1, RVA23=1`) | 5,554.65 ms | **3,968.17 ms** | 3.74× *(5.24× min)* |
+
+---
+
 ## Runtime Configuration Flags
 
 Nandina accepts `NANDINA_*` environment variables (and Android `nandina.*` / `ro.nandina.*` system properties), falling back to legacy `BERBERIS_*` / `berberis.*` / `ro.berberis.*` names when `NANDINA_*` is unset.

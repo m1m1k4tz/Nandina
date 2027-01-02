@@ -319,6 +319,22 @@ add_executable(nandina_program_runner_arm64
 )
 target_link_libraries(nandina_program_runner_arm64 PRIVATE nandina_core)
 
+# Statically linked RV64 program runner for direct execution on Android Bionic
+# (Cuttlefish RISC-V64) without requiring host glibc ld-linux-riscv64.
+add_executable(nandina_program_runner_arm64_static
+  program_runner/main.cc
+  program_runner/program_runner.cc
+)
+target_link_libraries(nandina_program_runner_arm64_static PRIVATE nandina_core)
+target_link_options(nandina_program_runner_arm64_static PRIVATE -static)
+
+# Native RISC-V64 static baseline of the raymarcher benchmark (for overhead ratio).
+add_executable(raymarcher_riscv64
+  examples/raymarcher_arm64.cc
+)
+target_compile_options(raymarcher_riscv64 PRIVATE -O2)
+target_link_options(raymarcher_riscv64 PRIVATE -static)
+
 enable_testing()
 
 # Phase 4A: AOSP native_bridge_support RV64 patcher & Soong/PRODUCT_PACKAGES validator.
@@ -484,6 +500,25 @@ if(NANDINA_AARCH64_CXX)
     COMMENT "Cross-compiling official ARM64 CLI raymarcher benchmark (raymarcher_arm64)"
   )
   add_custom_target(raymarcher_arm64_target ALL DEPENDS ${NANDINA_RAYMARCHER_ARM64})
+
+  set(NANDINA_BENCH_RVA23_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/bench_rva23_arm64")
+  add_custom_command(
+    OUTPUT ${NANDINA_BENCH_RVA23_ARM64}
+    COMMAND ${NANDINA_AARCH64_CXX}
+      -std=c++17
+      -O2
+      -static
+      -Wall
+      -Wextra
+      -fno-exceptions
+      -fno-rtti
+      ${CMAKE_CURRENT_SOURCE_DIR}/examples/bench_rva23_arm64.cc
+      -o ${NANDINA_BENCH_RVA23_ARM64}
+    DEPENDS
+      ${CMAKE_CURRENT_SOURCE_DIR}/examples/bench_rva23_arm64.cc
+    COMMENT "Cross-compiling ARM64 RVA23 microbenchmark (bench_rva23_arm64)"
+  )
+  add_custom_target(bench_rva23_arm64_target ALL DEPENDS ${NANDINA_BENCH_RVA23_ARM64})
 
   set(NANDINA_MINIJIT_SMC_TEST_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/guest_minijit_smc_test_arm64")
   add_custom_command(
