@@ -207,7 +207,16 @@ bool SpeculativeSmcTracker::IsPageProtected(GuestAddr addr) const noexcept {
 }
 
 void SpeculativeSmcTracker::OnGuestMmap(GuestAddr addr, size_t len, int guest_prot) {
-  if (len == 0) {
+  if (len == 0 || !IsEnabled()) {
+    return;
+  }
+  const bool has_protected = (protected_page_count_.load(std::memory_order_relaxed) != 0);
+  const bool is_exec = (guest_prot & PROT_EXEC) != 0;
+  // Fast path: non-executable data/stack/heap mappings do not need eager
+  // per-page hashtable tracking. If a guest ever translates from a writable
+  // non-PROT_EXEC mapping, ProtectTranslatedRange lazily probes /proc/self/maps.
+  if (!has_protected && !is_exec &&
+      tracked_page_count_.load(std::memory_order_relaxed) == 0) {
     return;
   }
   const size_t ps = PageSize();
@@ -215,7 +224,51 @@ void SpeculativeSmcTracker::OnGuestMmap(GuestAddr addr, size_t len, int guest_pr
   const GuestAddr end = AlignUp(addr + len, ps);
   std::lock_guard<std::mutex> lock(meta_mutex_);
   for (GuestAddr p = start; p < end; p += ps) {
-    RemoveProtectedPage(p);
+    if (has_protected) {
+      RemoveProtectedPage(p);
+    }
+    if (is_exec) {
+      if (guest_prot & PROT_WRITE) {
+        guest_writable_pages_.insert(p);
+        guest_readonly_pages_.erase(p);
+      } else {
+        guest_writable_pages_.erase(p);
+        guest_readonly_pages_.insert(p);
+      }
+    } else if (tracked_page_count_.load(std::memory_order_relaxed) != 0) {
+      // If a previously tracked page is remapped without PROT_EXEC, drop it.
+      guest_writable_pages_.erase(p);
+      guest_readonly_pages_.erase(p);
+    }
+  }
+  tracked_page_count_.store(
+      static_cast<uint64_t>(guest_writable_pages_.size() + guest_readonly_pages_.size()),
+      std::memory_order_relaxed);
+}
+
+void SpeculativeSmcTracker::OnGuestMprotect(GuestAddr addr, size_t len, int guest_prot) {
+  if (len == 0 || !IsEnabled()) {
+    return;
+  }
+  const bool has_protected = (protected_page_count_.load(std::memory_order_relaxed) != 0);
+  const bool is_exec = (guest_prot & PROT_EXEC) != 0;
+  if (!has_protected && !is_exec &&
+      tracked_page_count_.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  const size_t ps = PageSize();
+  const GuestAddr start = AlignPageDown(addr);
+  const GuestAddr end = AlignUp(addr + len, ps);
+  std::lock_guard<std::mutex> lock(meta_mutex_);
+  for (GuestAddr p = start; p < end; p += ps) {
+    if (has_protected) {
+      RemoveProtectedPage(p);
+    }
+    const bool already_tracked =
+        (guest_writable_pages_.count(p) != 0) || (guest_readonly_pages_.count(p) != 0);
+    if (!is_exec && !already_tracked) {
+      continue;
+    }
     if (guest_prot & PROT_WRITE) {
       guest_writable_pages_.insert(p);
       guest_readonly_pages_.erase(p);
@@ -224,14 +277,17 @@ void SpeculativeSmcTracker::OnGuestMmap(GuestAddr addr, size_t len, int guest_pr
       guest_readonly_pages_.insert(p);
     }
   }
-}
-
-void SpeculativeSmcTracker::OnGuestMprotect(GuestAddr addr, size_t len, int guest_prot) {
-  OnGuestMmap(addr, len, guest_prot);
+  tracked_page_count_.store(
+      static_cast<uint64_t>(guest_writable_pages_.size() + guest_readonly_pages_.size()),
+      std::memory_order_relaxed);
 }
 
 void SpeculativeSmcTracker::OnGuestMunmap(GuestAddr addr, size_t len) {
   if (len == 0) {
+    return;
+  }
+  const bool has_protected = (protected_page_count_.load(std::memory_order_relaxed) != 0);
+  if (!has_protected && tracked_page_count_.load(std::memory_order_relaxed) == 0) {
     return;
   }
   const size_t ps = PageSize();
@@ -239,10 +295,15 @@ void SpeculativeSmcTracker::OnGuestMunmap(GuestAddr addr, size_t len) {
   const GuestAddr end = AlignUp(addr + len, ps);
   std::lock_guard<std::mutex> lock(meta_mutex_);
   for (GuestAddr p = start; p < end; p += ps) {
-    RemoveProtectedPage(p);
+    if (has_protected) {
+      RemoveProtectedPage(p);
+    }
     guest_writable_pages_.erase(p);
     guest_readonly_pages_.erase(p);
   }
+  tracked_page_count_.store(
+      static_cast<uint64_t>(guest_writable_pages_.size() + guest_readonly_pages_.size()),
+      std::memory_order_relaxed);
 }
 
 void SpeculativeSmcTracker::OnGuestMremap(GuestAddr old_addr,
@@ -278,6 +339,9 @@ void SpeculativeSmcTracker::ProtectTranslatedRange(GuestAddr start, GuestAddr en
         } else {
           guest_readonly_pages_.insert(page);
         }
+        tracked_page_count_.store(
+            static_cast<uint64_t>(guest_writable_pages_.size() + guest_readonly_pages_.size()),
+            std::memory_order_relaxed);
       }
     }
     if (!should_protect) {
@@ -318,10 +382,14 @@ void SpeculativeSmcTracker::RecordPendingThreadDeopt(ThreadState* state,
                                                      GuestAddr fault_page) noexcept {
   g_pending_deopt_state = state;
   g_pending_deopt_page = fault_page;
+  GetInstance()->pending_deopt_count_.fetch_add(1, std::memory_order_release);
 }
 
 bool SpeculativeSmcTracker::ConsumePendingThreadDeopt(ThreadState* state,
                                                       GuestAddr* out_fault_page) noexcept {
+  if (GetInstance()->pending_deopt_count_.load(std::memory_order_relaxed) == 0) {
+    return false;
+  }
   if (g_pending_deopt_page == 0 || g_pending_deopt_state != state) {
     return false;
   }
@@ -330,6 +398,7 @@ bool SpeculativeSmcTracker::ConsumePendingThreadDeopt(ThreadState* state,
   }
   g_pending_deopt_state = nullptr;
   g_pending_deopt_page = 0;
+  GetInstance()->pending_deopt_count_.fetch_sub(1, std::memory_order_release);
   return true;
 }
 

@@ -1122,6 +1122,113 @@ void LiteTranslator::AdvSimdCopy(const Decoder::AdvSimdCopyArgs& args) {
     return;
   }
 
+  if (args.opcode == Decoder::AdvSimdCopyOpcode::kDupScalar && size <= 3 &&
+      index < (16u >> size)) {
+    const int32_t src_off = SimdRegOffset(args.rn) + static_cast<int32_t>(index << size);
+    const int32_t dst_off = SimdRegOffset(args.rd);
+    ScopedTemp val(&reg_cache_);
+    switch (size) {
+      case 0:
+        as_.Lbu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+        as_.Sb(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        return;
+      case 1:
+        as_.Lhu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+        as_.Sh(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        return;
+      case 2:
+        as_.Lwu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+        as_.Sw(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        return;
+      case 3:
+        as_.Ld(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        as_.Sd(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        as_.Sd(as_.zero, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off + 8});
+        return;
+    }
+  }
+
+  if (args.opcode == Decoder::AdvSimdCopyOpcode::kInsGeneral && size <= 3 &&
+      index < (16u >> size)) {
+    const int32_t dst_off = SimdRegOffset(args.rd) + static_cast<int32_t>(index << size);
+    Register src = (args.rn == 31) ? as_.zero : GetReg(args.rn);
+    switch (size) {
+      case 0:
+        as_.Sb(src, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        return;
+      case 1:
+        as_.Sh(src, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        return;
+      case 2:
+        as_.Sw(src, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        return;
+      case 3:
+        as_.Sd(src, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+        return;
+    }
+  }
+
+  if (args.opcode == Decoder::AdvSimdCopyOpcode::kUmov && size <= 3 &&
+      index < (16u >> size)) {
+    if (args.rd == 31) {
+      return;
+    }
+    const int32_t src_off = SimdRegOffset(args.rn) + static_cast<int32_t>(index << size);
+    ScopedTemp val(&reg_cache_);
+    switch (size) {
+      case 0:
+        as_.Lbu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        SetReg(args.rd, val);
+        return;
+      case 1:
+        as_.Lhu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        SetReg(args.rd, val);
+        return;
+      case 2:
+        as_.Lwu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        SetReg(args.rd, val);
+        return;
+      case 3:
+        as_.Ld(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+        SetReg(args.rd, val);
+        return;
+    }
+  }
+
+  if (args.opcode == Decoder::AdvSimdCopyOpcode::kInsElement && size <= 3 &&
+      index < (16u >> size)) {
+    const uint8_t src_index = static_cast<uint8_t>(args.imm4 >> size);
+    if (src_index < (16u >> size)) {
+      const int32_t src_off = SimdRegOffset(args.rn) + static_cast<int32_t>(src_index << size);
+      const int32_t dst_off = SimdRegOffset(args.rd) + static_cast<int32_t>(index << size);
+      ScopedTemp val(&reg_cache_);
+      switch (size) {
+        case 0:
+          as_.Lbu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+          as_.Sb(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+          return;
+        case 1:
+          as_.Lhu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+          as_.Sh(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+          return;
+        case 2:
+          as_.Lwu(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+          as_.Sw(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+          return;
+        case 3:
+          as_.Ld(val, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+          as_.Sd(val, {.base = Rv64RegisterCache::kStateReg, .disp = dst_off});
+          return;
+      }
+    }
+  }
+
   EmitInterpreterFallback(/*ends_region=*/false);
 }
 
@@ -1321,8 +1428,66 @@ void LiteTranslator::AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseA
 void LiteTranslator::AdvSimdShiftByImm(const Decoder::AdvSimdShiftImmArgs&) {
   EmitInterpreterFallback(/*ends_region=*/false);
 }
-void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs&) {
-  EmitInterpreterFallback(/*ends_region=*/false);
+void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs& args) {
+  using Op = Decoder::AdvSimdVecXIdxOpcode;
+  if (!rvv128_enabled_ ||
+      (args.opcode != Op::kFmla && args.opcode != Op::kFmls && args.opcode != Op::kFmul) ||
+      (args.size != 0b10 && args.size != 0b11)) {
+    EmitInterpreterFallback(/*ends_region=*/false);
+    return;
+  }
+  const bool is_double = (args.size == 0b11);
+  if (is_double && !args.q) {
+    EmitInterpreterFallback(/*ends_region=*/false);
+    return;
+  }
+  const uint8_t src_vl = is_double ? 2 : 4;
+  if (args.index >= src_vl) {
+    EmitInterpreterFallback(/*ends_region=*/false);
+    return;
+  }
+
+  auto* resume = as_.MakeLabel();
+  auto* slow = AddDeferredFallback(resume);
+  EmitGuardDefaultFpcr(&as_, slow);
+
+  const uint8_t lane_size = is_double ? 3 : 2;
+  const uint8_t vl = is_double ? 2 : (args.q ? 4 : 2);
+  const auto sew = is_double ? Asm::Vsew::kE64 : Asm::Vsew::kE32;
+
+  // Broadcast rm[index] into all lanes of v2 (load full 128-bit rm first).
+  as_.Vsetivli(as_.zero, src_vl, sew);
+  EmitLoadVReg(&as_, as_.v4, args.rm, lane_size);
+  as_.Vsetivli(as_.zero, vl, sew);
+  as_.VrgatherVI(as_.v2, as_.v4, args.index);
+  EmitLoadVReg(&as_, as_.v1, args.rn, lane_size);
+
+  switch (args.opcode) {
+    case Op::kFmul:
+      as_.VfmulVV(as_.v3, as_.v1, as_.v2);
+      break;
+    case Op::kFmla:
+      EmitLoadVReg(&as_, as_.v3, args.rd, lane_size);
+      as_.VfmaccVV(as_.v3, as_.v1, as_.v2);
+      break;
+    case Op::kFmls:
+      EmitLoadVReg(&as_, as_.v3, args.rd, lane_size);
+      as_.VfnmsacVV(as_.v3, as_.v1, as_.v2);
+      break;
+    default:
+      break;
+  }
+
+  // NaN guard: fall back to interpreter for bit-exact ARM NaN payloads and FPSR.IOC.
+  as_.VmfneVV(as_.v0, as_.v3, as_.v3);
+  as_.Vsetivli(as_.zero, 1, Asm::Vsew::kE8);
+  as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
+  as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
+  as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
+
+  as_.Vsetivli(as_.zero, vl, sew);
+  EmitStoreVReg(&as_, as_.v3, args.rd, lane_size, args.q);
+  as_.Bind(resume);
 }
 void LiteTranslator::AdvSimdScalarXIndexedElement(const Decoder::AdvSimdScalarXIdxArgs&) {
   EmitInterpreterFallback(/*ends_region=*/false);

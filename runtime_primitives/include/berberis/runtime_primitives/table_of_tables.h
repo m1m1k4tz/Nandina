@@ -70,7 +70,9 @@ class TableOfTables {
   /*may_discard*/ std::atomic<T>* Put(Key key, T value) {
     SplitKey split_key(key);
 
-    AllocateIfNecessary(split_key.high);
+    if (main_table_[split_key.high] == default_table_) {
+      AllocateIfNecessary(split_key.high);
+    }
 
     main_table_[split_key.high][split_key.low] = value;
     return &main_table_[split_key.high][split_key.low];
@@ -88,7 +90,9 @@ class TableOfTables {
   [[nodiscard]] std::atomic<T>* GetPointer(Key key) {
     SplitKey split_key(key);
 
-    AllocateIfNecessary(split_key.high);
+    if (main_table_[split_key.high] == default_table_) {
+      AllocateIfNecessary(split_key.high);
+    }
 
     return &main_table_[split_key.high][split_key.low];
   }

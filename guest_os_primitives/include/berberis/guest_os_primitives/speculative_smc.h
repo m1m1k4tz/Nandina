@@ -111,6 +111,8 @@ class SpeculativeSmcTracker {
   std::atomic<bool> enabled_{true};
   std::atomic<uint64_t> smc_write_faults_{0};
   std::atomic<uint64_t> protected_page_count_{0};
+  std::atomic<uint64_t> tracked_page_count_{0};
+  std::atomic<uint32_t> pending_deopt_count_{0};
 
   // Lock-free open-addressed hash table of currently mprotect(PROT_READ) pages,
   // backed by static BSS storage so SpeculativeSmcTracker fits in NewForever (<4KB).
