@@ -170,6 +170,10 @@ class Rv64RegisterCache {
     return false;
   }
 
+  bool IsGuestCached(uint8_t guest_idx) const {
+    return enable_reg_mapping_ && FindCacheSlot(guest_idx) >= 0;
+  }
+
   // Returns a host register holding guest X0..X30 or SP (idx 31).
   // When reg mapping is disabled, loads into a scratch temp register.
   HostReg GetForRead(uint8_t guest_idx) {

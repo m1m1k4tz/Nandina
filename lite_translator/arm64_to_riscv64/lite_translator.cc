@@ -943,6 +943,334 @@ void LiteTranslator::BranchLink(int32_t offset) {
   is_region_end_reached_ = true;
 }
 
+namespace {
+
+struct SimpleDiamondAlu {
+  enum class Kind : uint8_t { kAddImm, kSubImm, kAndReg, kOrrReg, kEorReg, kAddReg, kSubReg };
+  Kind kind = Kind::kAddImm;
+  bool is_64bit = true;
+  uint8_t rd = 31;
+  uint8_t rn = 31;
+  uint8_t rm = 31;
+  uint8_t shift_type = 0;  // 0=LSL, 1=LSR, 2=ASR
+  uint8_t shift_amount = 0;
+  uint32_t imm = 0;
+};
+
+bool TryDecodeSimpleDiamondAlu(uint32_t insn, SimpleDiamondAlu* out) {
+  const uint8_t rd = static_cast<uint8_t>(insn & 31u);
+  const uint8_t rn = static_cast<uint8_t>((insn >> 5) & 31u);
+  if (rd == 31u) {
+    return false;  // Reject SP/XZR destination.
+  }
+  const bool is_64bit = ((insn >> 31) & 1u) != 0;
+
+  // ADD/SUB (immediate), S=0: sf | op | 0 | 100010 | sh | imm12 | Rn | Rd.
+  if ((insn & 0x3f80'0000u) == 0x1100'0000u) {
+    if (rn == 31u) {
+      return false;  // Reject SP source.
+    }
+    const bool is_sub = ((insn >> 30) & 1u) != 0;
+    const bool sh = ((insn >> 22) & 1u) != 0;
+    uint32_t imm12 = (insn >> 10) & 0xfffu;
+    out->kind = is_sub ? SimpleDiamondAlu::Kind::kSubImm : SimpleDiamondAlu::Kind::kAddImm;
+    out->is_64bit = is_64bit;
+    out->rd = rd;
+    out->rn = rn;
+    out->rm = 31u;
+    out->shift_type = 0;
+    out->shift_amount = 0;
+    out->imm = sh ? (imm12 << 12) : imm12;
+    return true;
+  }
+
+  // Logical (shifted register), N=0, S=0: sf | opc | 01010 | shift | 0 | Rm | imm6 | Rn | Rd.
+  if ((insn & 0x1fe0'0000u) == 0x0a00'0000u) {
+    const uint8_t opc = static_cast<uint8_t>((insn >> 29) & 3u);
+    const uint8_t shift_type = static_cast<uint8_t>((insn >> 22) & 3u);
+    const uint8_t shift_amount = static_cast<uint8_t>((insn >> 10) & 63u);
+    if (opc == 3u || shift_type == 3u || (!is_64bit && shift_amount >= 32u)) {
+      return false;
+    }
+    out->kind = (opc == 0u)   ? SimpleDiamondAlu::Kind::kAndReg
+                : (opc == 1u) ? SimpleDiamondAlu::Kind::kOrrReg
+                              : SimpleDiamondAlu::Kind::kEorReg;
+    out->is_64bit = is_64bit;
+    out->rd = rd;
+    out->rn = rn;
+    out->rm = static_cast<uint8_t>((insn >> 16) & 31u);
+    out->shift_type = shift_type;
+    out->shift_amount = shift_amount;
+    out->imm = 0;
+    return true;
+  }
+
+  // ADD/SUB (shifted register), S=0: sf | op | 0 | 01011 | shift | 0 | Rm | imm6 | Rn | Rd.
+  if ((insn & 0x3f20'0000u) == 0x0b00'0000u) {
+    const bool is_sub = ((insn >> 30) & 1u) != 0;
+    const uint8_t shift_type = static_cast<uint8_t>((insn >> 22) & 3u);
+    const uint8_t shift_amount = static_cast<uint8_t>((insn >> 10) & 63u);
+    if (shift_type == 3u || (!is_64bit && shift_amount >= 32u)) {
+      return false;
+    }
+    out->kind = is_sub ? SimpleDiamondAlu::Kind::kSubReg : SimpleDiamondAlu::Kind::kAddReg;
+    out->is_64bit = is_64bit;
+    out->rd = rd;
+    out->rn = rn;
+    out->rm = static_cast<uint8_t>((insn >> 16) & 31u);
+    out->shift_type = shift_type;
+    out->shift_amount = shift_amount;
+    out->imm = 0;
+    return true;
+  }
+
+  return false;
+}
+
+int64_t SignExtendImm26(uint32_t raw) {
+  return static_cast<int64_t>(static_cast<int32_t>(raw << 6) >> 6);
+}
+
+}  // namespace
+
+bool LiteTranslator::TryEmitIfElseDiamond(Condition cond,
+                                          GuestAddr taken_pc,
+                                          GuestAddr fallthrough_pc,
+                                          PendingCompare* fused_cmp) {
+  if (!params_.enable_reg_mapping || !params_.enable_trace_merging) {
+    return false;
+  }
+  const GuestAddr page_mask = ~GuestAddr{0xfff};
+  const GuestAddr merge_pc = fallthrough_pc + 4;
+  if ((taken_pc & page_mask) != (start_pc_ & page_mask) ||
+      ((taken_pc + 4) & page_mask) != (start_pc_ & page_mask) ||
+      (fallthrough_pc & page_mask) != (start_pc_ & page_mask)) {
+    return false;
+  }
+  if (taken_pc + 8 > params_.end_pc || merge_pc > params_.end_pc) {
+    return false;
+  }
+  // Reject overlapping taken/else/merge instructions.
+  if (taken_pc == pc_ || taken_pc == fallthrough_pc || taken_pc + 4 == pc_ ||
+      taken_pc + 4 == fallthrough_pc) {
+    return false;
+  }
+
+  uint32_t taken_insn = 0;
+  uint32_t taken_br = 0;
+  uint32_t else_insn = 0;
+  std::memcpy(&taken_insn, ToHostAddr<const void>(taken_pc), sizeof(taken_insn));
+  std::memcpy(&taken_br, ToHostAddr<const void>(taken_pc + 4), sizeof(taken_br));
+  std::memcpy(&else_insn, ToHostAddr<const void>(fallthrough_pc), sizeof(else_insn));
+
+  // Verify taken_br is an unconditional direct B targeting merge_pc.
+  if ((taken_br & 0xfc00'0000u) != 0x1400'0000u) {
+    return false;
+  }
+  GuestAddr br_target =
+      static_cast<GuestAddr>(static_cast<int64_t>(taken_pc + 4) +
+                             SignExtendImm26(taken_br & 0x03ff'ffffu) * 4);
+  if (br_target != merge_pc) {
+    return false;
+  }
+
+  SimpleDiamondAlu taken_alu;
+  SimpleDiamondAlu else_alu;
+  if (!TryDecodeSimpleDiamondAlu(taken_insn, &taken_alu) ||
+      !TryDecodeSimpleDiamondAlu(else_insn, &else_alu)) {
+    return false;
+  }
+
+  // Collect all distinct non-31 guest GPRs touched by either arm (at most 6).
+  std::array<uint8_t, 6> regs{};
+  std::array<Register, 6> host_regs{as_.zero, as_.zero, as_.zero, as_.zero, as_.zero, as_.zero};
+  size_t num_regs = 0;
+  auto add_reg = [&](uint8_t r) {
+    if (r >= 31u) return;
+    for (size_t i = 0; i < num_regs; ++i) {
+      if (regs[i] == r) return;
+    }
+    regs[num_regs++] = r;
+  };
+  add_reg(taken_alu.rd);
+  add_reg(taken_alu.rn);
+  add_reg(taken_alu.rm);
+  add_reg(else_alu.rd);
+  add_reg(else_alu.rn);
+  add_reg(else_alu.rm);
+
+  // If flags must survive past the diamond, materialize any pending compare
+  // first so both arms preserve live lazy NZCV state untouched.
+  if (fused_cmp->valid && flags_live_) {
+    EmitMaterializePendingCompare(*fused_cmp);
+    fused_cmp->valid = false;
+  } else if (fused_cmp->valid) {
+    bool any_missing = false;
+    for (size_t i = 0; i < num_regs; ++i) {
+      if (!reg_cache_.IsGuestCached(regs[i])) {
+        any_missing = true;
+        break;
+      }
+    }
+    if (any_missing) {
+      // Preserve fused_cmp operands across GetForRead evictions using t4/t5.
+      if (fused_cmp->lhs != as_.zero) {
+        as_.Mv(as_.t4, fused_cmp->lhs);
+        fused_cmp->lhs = as_.t4;
+      }
+      if (!fused_cmp->has_imm && fused_cmp->rhs != as_.zero) {
+        as_.Mv(as_.t5, fused_cmp->rhs);
+        fused_cmp->rhs = as_.t5;
+      }
+    }
+  }
+
+  // Preload all referenced registers BEFORE branching so both arms share the
+  // exact same register-cache layout at merge_label.
+  for (size_t i = 0; i < num_regs; ++i) {
+    host_regs[i] = reg_cache_.GetForRead(regs[i]);
+  }
+  auto host_for = [&](uint8_t r) -> Register {
+    if (r == 31u) return as_.zero;
+    for (size_t i = 0; i < num_regs; ++i) {
+      if (regs[i] == r) return host_regs[i];
+    }
+    return as_.zero;
+  };
+
+  auto emit_alu = [&](const SimpleDiamondAlu& alu) {
+    Register dst = host_for(alu.rd);
+    Register rn = host_for(alu.rn);
+    if (alu.kind == SimpleDiamondAlu::Kind::kAddImm ||
+        alu.kind == SimpleDiamondAlu::Kind::kSubImm) {
+      int64_t signed_imm =
+          (alu.kind == SimpleDiamondAlu::Kind::kSubImm)
+              ? -static_cast<int64_t>(alu.imm)
+              : static_cast<int64_t>(alu.imm);
+      if (signed_imm >= -2048 && signed_imm <= 2047) {
+        if (alu.is_64bit) {
+          as_.Addi(dst, rn, static_cast<int32_t>(signed_imm));
+        } else {
+          as_.Addiw(dst, rn, static_cast<int32_t>(signed_imm));
+          EmitZext32(dst, dst);
+        }
+      } else {
+        as_.Li(as_.t0, static_cast<int64_t>(alu.imm));
+        if (alu.kind == SimpleDiamondAlu::Kind::kSubImm) {
+          if (alu.is_64bit) {
+            as_.Sub(dst, rn, as_.t0);
+          } else {
+            as_.Subw(dst, rn, as_.t0);
+            EmitZext32(dst, dst);
+          }
+        } else {
+          if (alu.is_64bit) {
+            as_.Add(dst, rn, as_.t0);
+          } else {
+            as_.Addw(dst, rn, as_.t0);
+            EmitZext32(dst, dst);
+          }
+        }
+      }
+      return;
+    }
+
+    Register rm = host_for(alu.rm);
+    if (alu.shift_amount != 0) {
+      Register shifted = as_.t0;
+      if (alu.is_64bit) {
+        if (alu.shift_type == 0u) {
+          as_.Slli(shifted, rm, alu.shift_amount);
+        } else if (alu.shift_type == 1u) {
+          as_.Srli(shifted, rm, alu.shift_amount);
+        } else {
+          as_.Srai(shifted, rm, alu.shift_amount);
+        }
+      } else {
+        if (alu.shift_type == 0u) {
+          as_.Slliw(shifted, rm, alu.shift_amount);
+          EmitZext32(shifted, shifted);
+        } else if (alu.shift_type == 1u) {
+          EmitZext32(shifted, rm);
+          as_.Srli(shifted, shifted, alu.shift_amount);
+        } else {
+          as_.Sraiw(shifted, rm, alu.shift_amount);
+          EmitZext32(shifted, shifted);
+        }
+      }
+      rm = shifted;
+    }
+
+    switch (alu.kind) {
+      case SimpleDiamondAlu::Kind::kAndReg:
+        as_.And(dst, rn, rm);
+        if (!alu.is_64bit) EmitZext32(dst, dst);
+        break;
+      case SimpleDiamondAlu::Kind::kOrrReg:
+        if (alu.rn == 31u && alu.shift_amount == 0) {
+          if (alu.is_64bit) {
+            if (dst != rm) as_.Mv(dst, rm);
+          } else {
+            EmitZext32(dst, rm);
+          }
+        } else {
+          as_.Or(dst, rn, rm);
+          if (!alu.is_64bit) EmitZext32(dst, dst);
+        }
+        break;
+      case SimpleDiamondAlu::Kind::kEorReg:
+        as_.Xor(dst, rn, rm);
+        if (!alu.is_64bit) EmitZext32(dst, dst);
+        break;
+      case SimpleDiamondAlu::Kind::kAddReg:
+        if (alu.is_64bit) {
+          as_.Add(dst, rn, rm);
+        } else {
+          as_.Addw(dst, rn, rm);
+          EmitZext32(dst, dst);
+        }
+        break;
+      case SimpleDiamondAlu::Kind::kSubReg:
+        if (alu.is_64bit) {
+          as_.Sub(dst, rn, rm);
+        } else {
+          as_.Subw(dst, rn, rm);
+          EmitZext32(dst, dst);
+        }
+        break;
+      default:
+        break;
+    }
+  };
+
+  auto* else_label = as_.MakeLabel();
+  auto* merge_label = as_.MakeLabel();
+  const Condition inv_cond = InvertCondition(cond);
+  if (fused_cmp->valid) {
+    EmitBranchOnCompare(*fused_cmp, inv_cond, *else_label);
+    fused_cmp->valid = false;
+  } else if (lazy_flag_op_ != Rv64LazyFlagOp::kNone) {
+    EmitBranchOnLazyCondition(lazy_flag_op_, inv_cond, /*invert=*/false, *else_label);
+  } else {
+    ScopedTemp cond_val(&reg_cache_);
+    EmitEvalCondition(cond_val, inv_cond);
+    as_.Bnez(cond_val, *else_label);
+  }
+
+  emit_alu(taken_alu);
+  as_.Jal(as_.zero, *merge_label);
+  as_.Bind(else_label);
+  emit_alu(else_alu);
+  as_.Bind(merge_label);
+
+  // Both destination registers are already mapped in reg_cache_; mark them dirty
+  // and clear zext32 conservatively.
+  reg_cache_.AcquireForWrite(taken_alu.rd);
+  reg_cache_.AcquireForWrite(else_alu.rd);
+  extra_consumed_bytes_ = 4;
+  return true;
+}
+
 void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
   GuestAddr taken_pc = pc_ + static_cast<int64_t>(offset);
   GuestAddr fallthrough_pc = pc_ + 4;
@@ -956,6 +1284,11 @@ void LiteTranslator::BranchCond(Condition cond, int32_t offset) {
       EmitMaterializePendingCompare(fused_cmp);
     }
     ExitRegion(taken_pc, /*check_pending_signals=*/offset <= 0);
+    return;
+  }
+
+  if (merge_fallthrough_ &&
+      TryEmitIfElseDiamond(cond, taken_pc, fallthrough_pc, &fused_cmp)) {
     return;
   }
 

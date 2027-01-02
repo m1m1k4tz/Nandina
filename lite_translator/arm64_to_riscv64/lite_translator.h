@@ -367,8 +367,24 @@ class LiteTranslator {
   void EmitCryptoThunkPmull(DiskRelocSymbol sym, uint8_t rd, uint8_t rn, uint8_t rm, bool q);
 
   // Shared helpers across scalar & FP/NEON translation units.
+  struct PendingCompare {
+    bool valid = false;
+    bool is_64bit = false;
+    bool is_sub = true;
+    bool has_imm = false;
+    uint32_t imm = 0;
+    Register lhs = Asm::zero;
+    Register rhs = Asm::zero;
+    bool lhs_zext32 = false;
+    bool rhs_zext32 = false;
+  };
+
   void ExitRegion(GuestAddr target_pc, bool check_pending_signals = true);
   void ExitRegionIndirect(Register target);
+  bool TryEmitIfElseDiamond(Condition cond,
+                            GuestAddr taken_pc,
+                            GuestAddr fallthrough_pc,
+                            PendingCompare* fused_cmp);
   void EmitZext32(Register dst, Register src);
   void EmitSext32(Register dst, Register src);
   void EmitExtendValue(Register dst, Register src, uint8_t extend_type, uint8_t shift_amount);
@@ -381,17 +397,6 @@ class LiteTranslator {
   static Condition InvertCondition(Condition cond) {
     return static_cast<Condition>(static_cast<uint8_t>(cond) ^ 1u);
   }
-  struct PendingCompare {
-    bool valid = false;
-    bool is_64bit = false;
-    bool is_sub = true;
-    bool has_imm = false;
-    uint32_t imm = 0;
-    Register lhs = Asm::zero;
-    Register rhs = Asm::zero;
-    bool lhs_zext32 = false;
-    bool rhs_zext32 = false;
-  };
 
   void SetLazyFlags(Rv64LazyFlagOp op, Register lhs, Register rhs);
   void SetLazyLogicFlags(Rv64LazyFlagOp op, Register res);
