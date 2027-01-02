@@ -618,18 +618,40 @@ void LiteTranslator::FpDataProc1(const Decoder::FpDataProc1Args& args) {
     return;
   }
   vreg_cache_.FlushReg(args.rn);
-  freg_cache_.FlushReg(args.rn);
   vreg_cache_.InvalidateReg(args.rd);
-  freg_cache_.InvalidateReg(args.rd);
-  vreg_cache_.InvalidateVtype();
   bool is_double = (args.ftype == 0b01);
   int32_t src_off = SimdRegOffset(args.rn);
+  const bool use_fcache = freg_cache_.enabled();
 
   // Bit-level unary ops (FMOV, FABS, FNEG) are FPCR-independent & preserve NaN payloads!
   using Op = Decoder::FpDataProc1Opcode;
   if (args.opcode == static_cast<uint8_t>(Op::kFmov) ||
       args.opcode == static_cast<uint8_t>(Op::kFabs) ||
       args.opcode == static_cast<uint8_t>(Op::kFneg)) {
+    if (use_fcache) {
+      Asm::FpRegister fn = freg_cache_.GetForRead(args.rn, is_double, args.rd);
+      Asm::FpRegister fd = freg_cache_.AcquireForWrite(args.rd, is_double, args.rn);
+      if (is_double) {
+        if (args.opcode == static_cast<uint8_t>(Op::kFmov)) {
+          if (fd != fn) as_.FmvD(fd, fn);
+        } else if (args.opcode == static_cast<uint8_t>(Op::kFabs)) {
+          as_.FabsD(fd, fn);
+        } else {
+          as_.FnegD(fd, fn);
+        }
+      } else {
+        if (args.opcode == static_cast<uint8_t>(Op::kFmov)) {
+          if (fd != fn) as_.FmvS(fd, fn);
+        } else if (args.opcode == static_cast<uint8_t>(Op::kFabs)) {
+          as_.FabsS(fd, fn);
+        } else {
+          as_.FnegS(fd, fn);
+        }
+      }
+      return;
+    }
+    freg_cache_.FlushReg(args.rn);
+    freg_cache_.InvalidateReg(args.rd);
     int32_t dst_off = SimdRegOffset(args.rd);
     ScopedTemp val(&reg_cache_);
     if (is_double) {
@@ -664,47 +686,100 @@ void LiteTranslator::FpDataProc1(const Decoder::FpDataProc1Args& args) {
   // whereas RV64 canonicalizes NaN).
   if (args.opcode == static_cast<uint8_t>(Op::kFsqrt) ||
       args.opcode == static_cast<uint8_t>(Op::kFcvtToOther1)) {
+    const bool dst_is_double = (args.opcode == static_cast<uint8_t>(Op::kFsqrt))
+                                   ? is_double
+                                   : !is_double;
+    Asm::FpRegister fn = kFpTmp0;
+    Asm::FpRegister fd = kFpTmp1;
+    if (use_fcache) {
+      fn = freg_cache_.GetForRead(args.rn, is_double, args.rd);
+      fd = (args.rd != args.rn)
+               ? freg_cache_.ReserveForWrite(args.rd, dst_is_double, args.rn)
+               : kFpTmp1;
+    }
     auto* resume = as_.MakeLabel();
     auto* slow = AddDeferredFallback(resume);
     EmitGuardDefaultFpcr(slow);
 
     if (is_double) {
-      as_.Fld(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
-      as_.FeqD(Rv64RegisterCache::kScratchReg, kFpTmp0, kFpTmp0);
+      if (!use_fcache) {
+        as_.Fld(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+      }
+      as_.FeqD(Rv64RegisterCache::kScratchReg, fn, fn);
       as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
     } else {
-      as_.Flw(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
-      as_.FeqS(Rv64RegisterCache::kScratchReg, kFpTmp0, kFpTmp0);
+      if (!use_fcache) {
+        as_.Flw(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = src_off});
+      }
+      as_.FeqS(Rv64RegisterCache::kScratchReg, fn, fn);
       as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
     }
 
     if (args.opcode == static_cast<uint8_t>(Op::kFsqrt)) {
       if (is_double) {
-        as_.FsqrtD(kFpTmp1, kFpTmp0, Asm::Rounding::kRne);
+        as_.FsqrtD(fd, fn, Asm::Rounding::kRne);
         // Guard negative non-zero input -> NaN so interpreter updates FPSR.IOC accurately.
-        as_.FeqD(Rv64RegisterCache::kScratchReg, kFpTmp1, kFpTmp1);
+        as_.FeqD(Rv64RegisterCache::kScratchReg, fd, fd);
         as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
-        EmitStoreScalarF64(&as_, args.rd, kFpTmp1);
+        if (use_fcache) {
+          if (args.rd == args.rn) {
+            auto dst = freg_cache_.AcquireForWrite(args.rd, true);
+            as_.FmvD(dst, fd);
+          } else {
+            freg_cache_.MarkDirty(args.rd);
+          }
+        } else {
+          EmitStoreScalarF64(&as_, args.rd, kFpTmp1);
+        }
       } else {
-        as_.FsqrtS(kFpTmp1, kFpTmp0, Asm::Rounding::kRne);
-        as_.FeqS(Rv64RegisterCache::kScratchReg, kFpTmp1, kFpTmp1);
+        as_.FsqrtS(fd, fn, Asm::Rounding::kRne);
+        as_.FeqS(Rv64RegisterCache::kScratchReg, fd, fd);
         as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
-        EmitStoreScalarF32(&as_, args.rd, kFpTmp1);
+        if (use_fcache) {
+          if (args.rd == args.rn) {
+            auto dst = freg_cache_.AcquireForWrite(args.rd, false);
+            as_.FmvS(dst, fd);
+          } else {
+            freg_cache_.MarkDirty(args.rd);
+          }
+        } else {
+          EmitStoreScalarF32(&as_, args.rd, kFpTmp1);
+        }
       }
     } else {
       // kFcvtToOther1: single -> double if !is_double, double -> single if is_double.
       if (is_double) {
-        as_.FcvtSD(kFpTmp1, kFpTmp0, Asm::Rounding::kRne);
-        EmitStoreScalarF32(&as_, args.rd, kFpTmp1);
+        as_.FcvtSD(fd, fn, Asm::Rounding::kRne);
+        if (use_fcache) {
+          if (args.rd == args.rn) {
+            auto dst = freg_cache_.AcquireForWrite(args.rd, false);
+            as_.FmvS(dst, fd);
+          } else {
+            freg_cache_.MarkDirty(args.rd);
+          }
+        } else {
+          EmitStoreScalarF32(&as_, args.rd, kFpTmp1);
+        }
       } else {
-        as_.FcvtDS(kFpTmp1, kFpTmp0, Asm::Rounding::kRne);
-        EmitStoreScalarF64(&as_, args.rd, kFpTmp1);
+        as_.FcvtDS(fd, fn, Asm::Rounding::kRne);
+        if (use_fcache) {
+          if (args.rd == args.rn) {
+            auto dst = freg_cache_.AcquireForWrite(args.rd, true);
+            as_.FmvD(dst, fd);
+          } else {
+            freg_cache_.MarkDirty(args.rd);
+          }
+        } else {
+          EmitStoreScalarF64(&as_, args.rd, kFpTmp1);
+        }
       }
     }
     as_.Bind(resume);
     return;
   }
 
+  freg_cache_.FlushReg(args.rn);
+  freg_cache_.InvalidateReg(args.rd);
   EmitInterpreterFallback(/*ends_region=*/false);
 }
 
@@ -740,6 +815,9 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
   auto* slow = AddDeferredFallback(resume);
   EmitGuardDefaultFpcr(slow);
 
+  const bool direct_fd = use_fcache && args.rd != args.rn && args.rd != args.rm;
+  const Asm::FpRegister fout = direct_fd ? fd : kFpTmp2;
+
   if (is_double) {
     if (!use_fcache) {
       as_.Fld(kFpTmp0, {.base = Rv64RegisterCache::kStateReg, .disp = SimdRegOffset(args.rn)});
@@ -747,28 +825,30 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
     }
     switch (op) {
       case static_cast<uint8_t>(Op::kFadd):
-        as_.FaddD(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FaddD(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFsub):
-        as_.FsubD(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FsubD(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFmul):
-        as_.FmulD(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FmulD(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFdiv):
-        as_.FdivD(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FdivD(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFnmul):
-        as_.FmulD(kFpTmp2, fn, fm, Asm::Rounding::kRne);
-        as_.FnegD(kFpTmp2, kFpTmp2);
+        as_.FmulD(fout, fn, fm, Asm::Rounding::kRne);
+        as_.FnegD(fout, fout);
         break;
     }
     // If result is NaN (either NaN input payload or 0/0, inf-inf, 0*inf), defer to
     // interpreter for bit-exact ARM NaN propagation and FPSR.IOC updates.
-    as_.FeqD(Rv64RegisterCache::kScratchReg, kFpTmp2, kFpTmp2);
+    as_.FeqD(Rv64RegisterCache::kScratchReg, fout, fout);
     as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
     if (use_fcache) {
-      as_.FmvD(fd, kFpTmp2);
+      if (!direct_fd) {
+        as_.FmvD(fd, kFpTmp2);
+      }
       freg_cache_.MarkDirty(args.rd);
     } else {
       EmitStoreScalarF64(&as_, args.rd, kFpTmp2);
@@ -780,26 +860,28 @@ void LiteTranslator::FpDataProc2(const Decoder::FpDataProc2Args& args) {
     }
     switch (op) {
       case static_cast<uint8_t>(Op::kFadd):
-        as_.FaddS(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FaddS(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFsub):
-        as_.FsubS(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FsubS(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFmul):
-        as_.FmulS(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FmulS(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFdiv):
-        as_.FdivS(kFpTmp2, fn, fm, Asm::Rounding::kRne);
+        as_.FdivS(fout, fn, fm, Asm::Rounding::kRne);
         break;
       case static_cast<uint8_t>(Op::kFnmul):
-        as_.FmulS(kFpTmp2, fn, fm, Asm::Rounding::kRne);
-        as_.FnegS(kFpTmp2, kFpTmp2);
+        as_.FmulS(fout, fn, fm, Asm::Rounding::kRne);
+        as_.FnegS(fout, fout);
         break;
     }
-    as_.FeqS(Rv64RegisterCache::kScratchReg, kFpTmp2, kFpTmp2);
+    as_.FeqS(Rv64RegisterCache::kScratchReg, fout, fout);
     as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
     if (use_fcache) {
-      as_.FmvS(fd, kFpTmp2);
+      if (!direct_fd) {
+        as_.FmvS(fd, kFpTmp2);
+      }
       freg_cache_.MarkDirty(args.rd);
     } else {
       EmitStoreScalarF32(&as_, args.rd, kFpTmp2);
@@ -839,6 +921,9 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
   auto* slow = AddDeferredFallback(resume);
   EmitGuardDefaultFpcr(slow);
 
+  const bool direct_fd = use_fcache && rd != rn && rd != rm && rd != ra;
+  const Asm::FpRegister fout = direct_fd ? fd : kFpTmp3;
+
   // ARM64 -> RV64 FMA sign mapping:
   //   FMADD  (o1=0, o0=0): +Ra + Rn*Rm  -> RV64 Fmadd(Rn, Rm, Ra)
   //   FMSUB  (o1=0, o0=1): +Ra - Rn*Rm  -> RV64 Fnmsub(Rn, Rm, Ra)
@@ -851,18 +936,20 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
       as_.Fld(kFpTmp2, {.base = Rv64RegisterCache::kStateReg, .disp = SimdRegOffset(ra)});
     }
     if (!o1 && !o0) {
-      as_.FmaddD(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FmaddD(fout, fn, fm, fa, Asm::Rounding::kRne);
     } else if (!o1 && o0) {
-      as_.FnmsubD(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FnmsubD(fout, fn, fm, fa, Asm::Rounding::kRne);
     } else if (o1 && !o0) {
-      as_.FnmaddD(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FnmaddD(fout, fn, fm, fa, Asm::Rounding::kRne);
     } else {
-      as_.FmsubD(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FmsubD(fout, fn, fm, fa, Asm::Rounding::kRne);
     }
-    as_.FeqD(Rv64RegisterCache::kScratchReg, kFpTmp3, kFpTmp3);
+    as_.FeqD(Rv64RegisterCache::kScratchReg, fout, fout);
     as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
     if (use_fcache) {
-      as_.FmvD(fd, kFpTmp3);
+      if (!direct_fd) {
+        as_.FmvD(fd, kFpTmp3);
+      }
       freg_cache_.MarkDirty(rd);
     } else {
       EmitStoreScalarF64(&as_, rd, kFpTmp3);
@@ -874,18 +961,20 @@ void LiteTranslator::FpDataProc3(uint8_t rd,
       as_.Flw(kFpTmp2, {.base = Rv64RegisterCache::kStateReg, .disp = SimdRegOffset(ra)});
     }
     if (!o1 && !o0) {
-      as_.FmaddS(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FmaddS(fout, fn, fm, fa, Asm::Rounding::kRne);
     } else if (!o1 && o0) {
-      as_.FnmsubS(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FnmsubS(fout, fn, fm, fa, Asm::Rounding::kRne);
     } else if (o1 && !o0) {
-      as_.FnmaddS(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FnmaddS(fout, fn, fm, fa, Asm::Rounding::kRne);
     } else {
-      as_.FmsubS(kFpTmp3, fn, fm, fa, Asm::Rounding::kRne);
+      as_.FmsubS(fout, fn, fm, fa, Asm::Rounding::kRne);
     }
-    as_.FeqS(Rv64RegisterCache::kScratchReg, kFpTmp3, kFpTmp3);
+    as_.FeqS(Rv64RegisterCache::kScratchReg, fout, fout);
     as_.Beqz(Rv64RegisterCache::kScratchReg, *slow);
     if (use_fcache) {
-      as_.FmvS(fd, kFpTmp3);
+      if (!direct_fd) {
+        as_.FmvS(fd, kFpTmp3);
+      }
       freg_cache_.MarkDirty(rd);
     } else {
       EmitStoreScalarF32(&as_, rd, kFpTmp3);
