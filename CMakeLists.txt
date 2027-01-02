@@ -344,6 +344,13 @@ add_executable(raymarcher_riscv64
 target_compile_options(raymarcher_riscv64 PRIVATE -O2)
 target_link_options(raymarcher_riscv64 PRIVATE -static)
 
+# Native RISC-V64 static baseline of the CLI hotspot suite.
+add_executable(bench_hotspots_riscv64
+  examples/bench_hotspots_arm64.cc
+)
+target_compile_options(bench_hotspots_riscv64 PRIVATE -O2)
+target_link_options(bench_hotspots_riscv64 PRIVATE -static)
+
 enable_testing()
 
 # Phase 4A: AOSP native_bridge_support RV64 patcher & Soong/PRODUCT_PACKAGES validator.
@@ -528,6 +535,25 @@ if(NANDINA_AARCH64_CXX)
     COMMENT "Cross-compiling ARM64 RVA23 microbenchmark (bench_rva23_arm64)"
   )
   add_custom_target(bench_rva23_arm64_target ALL DEPENDS ${NANDINA_BENCH_RVA23_ARM64})
+
+  set(NANDINA_BENCH_HOTSPOTS_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/bench_hotspots_arm64")
+  add_custom_command(
+    OUTPUT ${NANDINA_BENCH_HOTSPOTS_ARM64}
+    COMMAND ${NANDINA_AARCH64_CXX}
+      -std=c++17
+      -O2
+      -static
+      -Wall
+      -Wextra
+      -fno-exceptions
+      -fno-rtti
+      ${CMAKE_CURRENT_SOURCE_DIR}/examples/bench_hotspots_arm64.cc
+      -o ${NANDINA_BENCH_HOTSPOTS_ARM64}
+    DEPENDS
+      ${CMAKE_CURRENT_SOURCE_DIR}/examples/bench_hotspots_arm64.cc
+    COMMENT "Cross-compiling ARM64 CLI hotspot test suite (bench_hotspots_arm64)"
+  )
+  add_custom_target(bench_hotspots_arm64_target ALL DEPENDS ${NANDINA_BENCH_HOTSPOTS_ARM64})
 
   set(NANDINA_MINIJIT_SMC_TEST_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/guest_minijit_smc_test_arm64")
   add_custom_command(

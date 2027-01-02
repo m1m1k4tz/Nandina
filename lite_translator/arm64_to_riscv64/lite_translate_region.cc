@@ -375,7 +375,8 @@ std::vector<TraceStep> DiscoverTraceAndFlagLiveness(GuestAddr start_pc,
 
     GuestAddr cond_target = 0;
     if (params.enable_trace_merging &&
-        TryDecodeCondBranchTarget(cur_pc, insn, &cond_target)) {
+        TryDecodeCondBranchTarget(cur_pc, insn, &cond_target) &&
+        !(params.allow_in_region_loops && cond_target == start_pc)) {
       GuestAddr fallthrough = cur_pc + 4;
       if (SameGuestPage(fallthrough, start_pc) && fallthrough < params.end_pc &&
           (fallthrough + 4 - start_pc) <= kMaxBigBlockSpanBytes &&
@@ -482,7 +483,59 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
   SemanticsPlayer<LiteTranslator> player(&translator);
   Decoder<SemanticsPlayer<LiteTranslator>> decoder(&player);
 
-  translator.StartRegion(start_pc);
+  // If the region ends with an in-region self-loop back-edge to start_pc,
+  // collect a conservative mask of loop-carried guest GPRs (x0..x30) to
+  // preload once before loop_header_label_ so the back-edge skips FlushAll().
+  uint32_t loop_preload_gpr_mask = 0;
+  if (params.allow_in_region_loops && params.enable_reg_mapping && !steps.empty() &&
+      steps.size() <= 48) {
+    GuestAddr back_target = 0;
+    if (TryDecodeCondBranchTarget(steps.back().pc, steps.back().insn, &back_target) &&
+        back_target == start_pc) {
+      uint32_t mask = 0;
+      auto add_reg = [&](uint32_t r) {
+        if (r < 31) {
+          mask |= (1u << r);
+        }
+      };
+      for (const auto& s : steps) {
+        uint32_t insn = s.insn;
+        uint32_t op0 = (insn >> 25) & 0xfu;
+        if ((op0 & 0xeu) == 0x8u) {
+          // Data processing (immediate): Rd=[4:0], Rn=[9:5].
+          add_reg(insn & 31u);
+          add_reg((insn >> 5) & 31u);
+        } else if (op0 == 0x5u || op0 == 0xdu) {
+          // Data processing (register): Rd=[4:0], Rn=[9:5], Rm=[20:16], Ra=[14:10].
+          add_reg(insn & 31u);
+          add_reg((insn >> 5) & 31u);
+          add_reg((insn >> 16) & 31u);
+          if ((insn & 0x1f00'0000u) == 0x1b00'0000u) {
+            add_reg((insn >> 10) & 31u);  // MADD/MSUB Ra
+          }
+        } else if ((op0 & 0x5u) == 0x4u) {
+          // Loads and stores: Rn=[9:5], plus Rt=[4:0] for non-SIMD (bit26=0).
+          add_reg((insn >> 5) & 31u);
+          if (((insn >> 26) & 1u) == 0) {
+            add_reg(insn & 31u);
+          }
+        } else if ((insn & 0x7e00'0000u) == 0x3400'0000u ||
+                   (insn & 0x7e00'0000u) == 0x3600'0000u) {
+          // CBZ/CBNZ/TBZ/TBNZ: Rt=[4:0].
+          add_reg(insn & 31u);
+        }
+      }
+      if (mask != 0 &&
+          static_cast<size_t>(__builtin_popcount(mask)) <= Rv64RegisterCache::kNumCacheRegs) {
+        loop_preload_gpr_mask = mask;
+      }
+    }
+  }
+  const bool loop_kills_flags_before_read =
+      (loop_preload_gpr_mask != 0 && !steps.empty() &&
+       PathKillsFlagsBeforeRead(start_pc, steps.back().pc, params.end_pc));
+
+  translator.StartRegion(start_pc, loop_preload_gpr_mask, loop_kills_flags_before_read);
 
   GuestAddr max_pc_end = start_pc;
   GuestAddr next_exit_pc = start_pc;

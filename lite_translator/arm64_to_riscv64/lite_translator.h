@@ -28,6 +28,7 @@
 #include "berberis/guest_state/guest_state_arch.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "lite_translator/arm64_to_riscv64/register_cache.h"
+#include "lite_translator/arm64_to_riscv64/vreg_cache.h"
 #include "lite_translator/arm64_to_riscv64/stack_frame_fsm.h"
 
 namespace berberis {
@@ -58,7 +59,9 @@ class LiteTranslator {
   static bool HostSupportsRvv128();
 
   // Region lifecycle.
-  void StartRegion(GuestAddr start_pc);
+  void StartRegion(GuestAddr start_pc,
+                   uint32_t loop_preload_gpr_mask = 0,
+                   bool loop_kills_flags_before_read = false);
   void StartInstruction(GuestAddr pc,
                         bool flags_live,
                         bool merge_fallthrough = false,
@@ -285,6 +288,7 @@ class LiteTranslator {
     GuestAddr insn_pc;
     Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
+    std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
   };
 
   struct RecoveryStub {
@@ -292,6 +296,7 @@ class LiteTranslator {
     GuestAddr insn_pc;
     Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
+    std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
   };
 
   struct SideExitStub {
@@ -301,6 +306,7 @@ class LiteTranslator {
     bool flags_live;
     Rv64LazyFlagOp lazy_flag_op;
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
+    std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
   };
 
   struct LiteralSlot {
@@ -407,8 +413,12 @@ class LiteTranslator {
   bool is_region_end_reached_ = false;
   bool success_ = true;
   bool rvv128_enabled_ = false;
+  Rv64VectorCache vreg_cache_;
   bool fpcr_zero_verified_ = false;
+  bool loop_kills_flags_before_read_ = false;
+  Asm::Label* loop_preload_label_ = nullptr;
   Asm::Label* loop_header_label_ = nullptr;
+  std::vector<Rv64RegisterCache::SavedEntry> loop_entry_snapshot_;
   size_t estimated_epilogue_bytes_ = 256;
   std::vector<DeferredFallback> deferred_fallbacks_;
   std::vector<RecoveryStub> recovery_stubs_;

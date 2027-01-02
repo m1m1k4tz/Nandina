@@ -224,11 +224,58 @@ class Rv64RegisterCache {
     }
   }
 
-  // Marks all currently mapped cache entries dirty (used if an inline sequence
-  // didn't go through SetGuestReg).
+  // Marks all currently mapped cache entries clean.
   void MarkAllMappedClean() {
     for (size_t i = 0; i < kNumCacheRegs; ++i) {
       entries_[i].dirty = false;
+    }
+  }
+
+  // Marks all currently mapped cache entries dirty (used at loop headers so
+  // side-exits, traps, and loop exits always flush loop-carried mutations).
+  void MarkAllMappedDirty() {
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (entries_[i].guest_idx != kInvalidGuest) {
+        entries_[i].dirty = true;
+      }
+    }
+  }
+
+  // Returns true if every entry in `loop_entry` is still mapped to the exact
+  // same host register (allowing zero-spill in-region self-loop back-edges).
+  bool MatchesLoopEntry(const std::vector<SavedEntry>& loop_entry) const {
+    if (!enable_reg_mapping_ || loop_entry.empty()) {
+      return false;
+    }
+    for (const auto& e : loop_entry) {
+      int slot = FindCacheSlot(e.guest_idx);
+      if (slot < 0 || kCacheRegs[slot] != e.host_reg) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Flushes any dirty cached register NOT in `loop_entry`.
+  void FlushExtrasOutsideLoopEntry(const std::vector<SavedEntry>& loop_entry) {
+    if (!enable_reg_mapping_) {
+      return;
+    }
+    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      if (entries_[i].guest_idx == kInvalidGuest || !entries_[i].dirty) {
+        continue;
+      }
+      bool in_entry = false;
+      for (const auto& e : loop_entry) {
+        if (e.guest_idx == entries_[i].guest_idx) {
+          in_entry = true;
+          break;
+        }
+      }
+      if (!in_entry) {
+        as_->Sd(kCacheRegs[i], {.base = kStateReg, .disp = GuestSlotOffset(entries_[i].guest_idx)});
+        entries_[i].dirty = false;
+      }
     }
   }
 

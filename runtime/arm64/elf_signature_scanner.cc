@@ -49,7 +49,11 @@ void TrampolineMemcpy(HostCode /*callee*/, ProcessState* state) {
   auto* dst = ToHostAddr<void>(state->cpu.x[0]);
   const auto* src = ToHostAddr<const void>(state->cpu.x[1]);
   size_t n = static_cast<size_t>(state->cpu.x[2]);
-  void* res = intrinsics::rv64_hooks::NandinaMemcpy(dst, src, n);
+  // In arm-optimized-routines (Bionic & glibc), __memmove_generic shares the
+  // exact 4-instruction prologue of __memcpy_generic. Route hooked memcpy
+  // through overlap-safe NandinaMemmove (which tail-calls NandinaMemcpy when
+  // non-overlapping) so backward overlapping memmove never corrupts memory.
+  void* res = intrinsics::rv64_hooks::NandinaMemmove(dst, src, n);
   state->cpu.x[0] = ToGuestAddr(res);
 }
 
