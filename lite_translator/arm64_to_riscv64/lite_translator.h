@@ -312,6 +312,18 @@ class LiteTranslator {
     std::vector<Rv64FpRegCache::SavedFEntry> mapped_fentries;
   };
 
+  struct PendingCompare {
+    bool valid = false;
+    bool is_64bit = false;
+    bool is_sub = true;
+    bool has_imm = false;
+    uint32_t imm = 0;
+    Register lhs = Asm::zero;
+    Register rhs = Asm::zero;
+    bool lhs_zext32 = false;
+    bool rhs_zext32 = false;
+  };
+
   struct PendingFpCompare {
     bool valid = false;
     bool is_double = false;
@@ -328,6 +340,8 @@ class LiteTranslator {
     Rv64LazyFlagOp lazy_flag_op;
     bool has_pending_fp_cmp = false;
     PendingFpCompare pending_fp_cmp{};
+    bool has_pending_cmp = false;
+    PendingCompare pending_cmp{};
     std::vector<Rv64RegisterCache::SavedEntry> mapped_entries;
     std::vector<Rv64VectorCache::SavedVEntry> mapped_ventries;
     std::vector<Rv64FpRegCache::SavedFEntry> mapped_fentries;
@@ -362,7 +376,8 @@ class LiteTranslator {
   Asm::Label* AddSideExit(GuestAddr target_pc,
                           bool check_pending_signals,
                           bool flags_live,
-                          const PendingFpCompare* deferred_fp_cmp = nullptr);
+                          const PendingFpCompare* deferred_fp_cmp = nullptr,
+                          const PendingCompare* deferred_cmp = nullptr);
 
   // Relocatable 64-bit constant pool emitters for persistent on-disk JIT cache.
   void EmitLoadHostSymbol(Register dst, DiskRelocSymbol sym);
@@ -385,18 +400,6 @@ class LiteTranslator {
   void EmitCryptoThunkPmull(DiskRelocSymbol sym, uint8_t rd, uint8_t rn, uint8_t rm, bool q);
 
   // Shared helpers across scalar & FP/NEON translation units.
-  struct PendingCompare {
-    bool valid = false;
-    bool is_64bit = false;
-    bool is_sub = true;
-    bool has_imm = false;
-    uint32_t imm = 0;
-    Register lhs = Asm::zero;
-    Register rhs = Asm::zero;
-    bool lhs_zext32 = false;
-    bool rhs_zext32 = false;
-  };
-
   void ExitRegion(GuestAddr target_pc, bool check_pending_signals = true);
   void ExitRegionIndirect(Register target);
   bool TryEmitIfElseDiamond(Condition cond,
