@@ -261,6 +261,7 @@ class Rv64RegisterCache {
       entries_[i].last_use = 0;
     }
     clock_ = 0;
+    eviction_count_ = 0;
   }
 
   // Snapshot helpers for out-of-line slowpaths (e.g. FP NaN / non-default FPCR fallback)
@@ -389,24 +390,53 @@ class Rv64RegisterCache {
         return static_cast<int>(i);
       }
     }
-    // Otherwise evict the least-recently-used slot, spilling if dirty.
-    size_t lru = 0;
-    uint32_t best_use = entries_[0].last_use;
-    for (size_t i = 1; i < kNumCacheRegs; ++i) {
-      if (entries_[i].last_use < best_use) {
-        best_use = entries_[i].last_use;
-        lru = i;
+    // Evict a victim slot, spilling if dirty.
+    // Normal mode uses pure LRU (optimal for working sets <= kNumCacheRegs).
+    // When repeated evictions indicate a cyclic working set slightly larger than
+    // kNumCacheRegs (e.g. ChaCha20's 16 live words on 14 slots), pure LRU has a
+    // 0% hit rate; switch to MRU-minus-4 (never evicting the 4 most-recently-used
+    // operands that may be in flight for the current instruction).
+    ++eviction_count_;
+    size_t victim = 0;
+    if (eviction_count_ >= 8 && clock_ > 4) {
+      uint32_t max_safe_use = 0;
+      bool found = false;
+      for (size_t i = 0; i < kNumCacheRegs; ++i) {
+        if (entries_[i].last_use + 4 <= clock_) {
+          if (!found || entries_[i].last_use > max_safe_use) {
+            max_safe_use = entries_[i].last_use;
+            victim = i;
+            found = true;
+          }
+        }
+      }
+      if (!found) {
+        uint32_t best_use = entries_[0].last_use;
+        for (size_t i = 1; i < kNumCacheRegs; ++i) {
+          if (entries_[i].last_use < best_use) {
+            best_use = entries_[i].last_use;
+            victim = i;
+          }
+        }
+      }
+    } else {
+      uint32_t best_use = entries_[0].last_use;
+      for (size_t i = 1; i < kNumCacheRegs; ++i) {
+        if (entries_[i].last_use < best_use) {
+          best_use = entries_[i].last_use;
+          victim = i;
+        }
       }
     }
-    if (entries_[lru].dirty) {
-      as_->Sd(kCacheRegs[lru],
-              {.base = kStateReg, .disp = GuestSlotOffset(entries_[lru].guest_idx)});
+    if (entries_[victim].dirty) {
+      as_->Sd(kCacheRegs[victim],
+              {.base = kStateReg, .disp = GuestSlotOffset(entries_[victim].guest_idx)});
     }
-    entries_[lru].guest_idx = kInvalidGuest;
-    entries_[lru].dirty = false;
-    entries_[lru].zext32 = false;
-    entries_[lru].last_use = 0;
-    return static_cast<int>(lru);
+    entries_[victim].guest_idx = kInvalidGuest;
+    entries_[victim].dirty = false;
+    entries_[victim].zext32 = false;
+    entries_[victim].last_use = 0;
+    return static_cast<int>(victim);
   }
 
   Asm* as_;
@@ -414,6 +444,7 @@ class Rv64RegisterCache {
   uint32_t temp_in_use_mask_ = 0;
   uint32_t temp_zext32_mask_ = 0;
   uint32_t clock_ = 0;
+  uint32_t eviction_count_ = 0;
   std::array<CacheEntry, kNumCacheRegs> entries_{};
 };
 
