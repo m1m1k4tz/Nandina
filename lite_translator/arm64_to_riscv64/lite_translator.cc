@@ -477,12 +477,16 @@ void LiteTranslator::EmitIndirectPicDispatch(GuestAddr site_pc) {
     }
   }
 
+  const bool elide_pic_fence = device_arch_info::GetRiscv64Capabilities().has_ssdtso;
+
   // Seqlock begin: odd sequence number means concurrent writer -> miss.
   as_.Ld(as_.t1,
          {.base = as_.t0, .disp = static_cast<int32_t>(offsetof(IndirectBranchPicSite, seq))});
   as_.Andi(as_.t2, as_.t1, 1);
   as_.Bnez(as_.t2, *pic_miss);
-  as_.Fence(0b0010, 0b0010);
+  if (!elide_pic_fence) {
+    as_.Fence(0b0010, 0b0010);
+  }
 
   // Entry 0 check.
   as_.Ld(as_.t2,
@@ -493,7 +497,9 @@ void LiteTranslator::EmitIndirectPicDispatch(GuestAddr site_pc) {
          {.base = as_.t0,
           .disp = static_cast<int32_t>(offsetof(IndirectBranchPicSite, host_addr_0))});
   as_.Beqz(as_.t3, *pic_miss);
-  as_.Fence(0b0010, 0b0010);
+  if (!elide_pic_fence) {
+    as_.Fence(0b0010, 0b0010);
+  }
   as_.Ld(as_.t4,
          {.base = as_.t0, .disp = static_cast<int32_t>(offsetof(IndirectBranchPicSite, seq))});
   as_.Bne(as_.t1, as_.t4, *pic_miss);
@@ -509,7 +515,9 @@ void LiteTranslator::EmitIndirectPicDispatch(GuestAddr site_pc) {
          {.base = as_.t0,
           .disp = static_cast<int32_t>(offsetof(IndirectBranchPicSite, host_addr_1))});
   as_.Beqz(as_.t3, *pic_miss);
-  as_.Fence(0b0010, 0b0010);
+  if (!elide_pic_fence) {
+    as_.Fence(0b0010, 0b0010);
+  }
   as_.Ld(as_.t4,
          {.base = as_.t0, .disp = static_cast<int32_t>(offsetof(IndirectBranchPicSite, seq))});
   as_.Bne(as_.t1, as_.t4, *pic_miss);

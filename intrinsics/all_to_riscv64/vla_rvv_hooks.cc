@@ -126,6 +126,11 @@ void* NandinaMemcpy(void* dst, const void* src, size_t n) {
 #if defined(__riscv) && (__riscv_xlen == 64)
   if (device_arch_info::GetRiscv64Capabilities().has_v) {
     g_vla_rvv_calls.fetch_add(1, std::memory_order_relaxed);
+    // For bulk copies, delegate to host libc memcpy (already tuned with
+    // aligned word/RVV loops on real silicon and native speed in QEMU TCG).
+    if (n >= 128) {
+      return std::memcpy(dst, src, n);
+    }
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
     size_t rem = n;
@@ -161,6 +166,10 @@ void* NandinaMemset(void* dst, int c, size_t n) {
 #if defined(__riscv) && (__riscv_xlen == 64)
   if (device_arch_info::GetRiscv64Capabilities().has_v) {
     g_vla_rvv_calls.fetch_add(1, std::memory_order_relaxed);
+    // For bulk fills, delegate to host libc memset.
+    if (n >= 128) {
+      return std::memset(dst, c, n);
+    }
     auto* d = static_cast<uint8_t*>(dst);
     const uint64_t val = static_cast<uint8_t>(c);
     size_t rem = n;
@@ -201,6 +210,11 @@ void* NandinaMemmove(void* dst, const void* src, size_t n) {
 #if defined(__riscv) && (__riscv_xlen == 64)
   if (device_arch_info::GetRiscv64Capabilities().has_v) {
     g_vla_rvv_calls.fetch_add(1, std::memory_order_relaxed);
+    // For bulk overlapping moves (especially small `gap`), delegate to host
+    // libc memmove to avoid O(n / gap) vsetvli transitions.
+    if (n >= 128 || gap < 16) {
+      return std::memmove(dst, src, n);
+    }
     auto* d_end = static_cast<uint8_t*>(dst) + n;
     const auto* s_end = static_cast<const uint8_t*>(src) + n;
     size_t rem = n;
@@ -241,6 +255,11 @@ int NandinaMemcmp(const void* s1, const void* s2, size_t n) {
 #if defined(__riscv) && (__riscv_xlen == 64)
   if (device_arch_info::GetRiscv64Capabilities().has_v) {
     g_vla_rvv_calls.fetch_add(1, std::memory_order_relaxed);
+    // For bulk compares, delegate to host libc memcmp (avoids per-chunk C++
+    // loop overhead around vsetvli/vfirst.m).
+    if (n >= 128) {
+      return std::memcmp(s1, s2, n);
+    }
     const auto* a = static_cast<const uint8_t*>(s1);
     const auto* b = static_cast<const uint8_t*>(s2);
     size_t rem = n;

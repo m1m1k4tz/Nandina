@@ -82,9 +82,10 @@ add_custom_target(nandina_gen_jni DEPENDS
   ${NANDINA_JNI_TRAMPOLINES_INL}
 )
 
+option(NANDINA_BIONIC "Build against Android Bionic sysroot (NDK)" OFF)
+
 set(NANDINA_INCLUDE_DIRS
   ${NANDINA_GEN_INCLUDE_DIR}
-  ${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims
   ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/guest_state/include
   ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/guest_state_accessor/include
   ${CMAKE_CURRENT_SOURCE_DIR}/refs/native_bridge_support/android_api/linker/include
@@ -121,6 +122,14 @@ set(NANDINA_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime_primitives/include
   ${CMAKE_CURRENT_SOURCE_DIR}/tiny_loader/include
 )
+if(NANDINA_BIONIC)
+  # Let NDK Bionic headers win for android/fdsan.h, android/log.h, jni.h,
+  # sys/system_properties.h, etc.; fall back to shims only for AOSP-internal
+  # headers (android-base/*, cutils/log.h, procinfo/process_map.h, ziparchive/*).
+  add_compile_options("SHELL:-idirafter ${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims")
+else()
+  list(INSERT NANDINA_INCLUDE_DIRS 1 ${CMAKE_CURRENT_SOURCE_DIR}/cmake/android_shims)
+endif()
 
 set(NANDINA_CORE_SRCS
   # assembler
@@ -229,6 +238,11 @@ set(NANDINA_CORE_SRCS
   runtime_primitives/code_pool.cc
   runtime_primitives/crash_reporter.cc
   runtime_primitives/exec_region_anonymous.cc
+)
+if(NANDINA_BIONIC)
+  list(APPEND NANDINA_CORE_SRCS runtime_primitives/exec_region_elf_backed.cc)
+endif()
+list(APPEND NANDINA_CORE_SRCS
   runtime_primitives/guest_code_region.cc
   runtime_primitives/guest_function_wrapper_impl.cc
   runtime_primitives/host_entries.cc
@@ -301,7 +315,15 @@ target_include_directories(nandina_core PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/kernel_api
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/arm64
 )
-target_link_libraries(nandina_core PUBLIC pthread dl atomic m)
+set(NANDINA_PLATFORM_LIBS pthread dl atomic m)
+if(NANDINA_BIONIC OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+  set(NANDINA_PLATFORM_LIBS dl log m)
+  if(NANDINA_LIBDL_ANDROID_PATH AND EXISTS "${NANDINA_LIBDL_ANDROID_PATH}")
+    list(APPEND NANDINA_PLATFORM_LIBS "${NANDINA_LIBDL_ANDROID_PATH}")
+  endif()
+endif()
+
+target_link_libraries(nandina_core PUBLIC ${NANDINA_PLATFORM_LIBS})
 
 # Shared Android NativeBridge library: libnandina.so
 add_library(nandina SHARED ${NANDINA_BRIDGE_SRCS})
@@ -319,7 +341,7 @@ target_include_directories(nandina PRIVATE
 )
 target_link_libraries(nandina
   PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,nandina_core>
-  PUBLIC pthread dl atomic m
+  PUBLIC ${NANDINA_PLATFORM_LIBS}
 )
 
 add_executable(nandina_program_runner_arm64

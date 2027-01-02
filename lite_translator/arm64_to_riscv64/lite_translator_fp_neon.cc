@@ -1346,18 +1346,23 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
       EmitLoadVReg(&as_, as_.v2, args.rm, lane_size);
     }
 
+    const bool direct_vd =
+        use_cache && (args.opcode != Op::kFmlaV && args.opcode != Op::kFmlsV) &&
+        args.rd != args.rn && args.rd != args.rm;
+    const Asm::VRegister vout = direct_vd ? vd_cached : as_.v3;
+
     switch (args.opcode) {
       case Op::kFaddV:
-        as_.VfaddVV(as_.v3, vn, vm);
+        as_.VfaddVV(vout, vn, vm);
         break;
       case Op::kFsubV:
-        as_.VfsubVV(as_.v3, vn, vm);
+        as_.VfsubVV(vout, vn, vm);
         break;
       case Op::kFmulV:
-        as_.VfmulVV(as_.v3, vn, vm);
+        as_.VfmulVV(vout, vn, vm);
         break;
       case Op::kFdivV:
-        as_.VfdivVV(as_.v3, vn, vm);
+        as_.VfdivVV(vout, vn, vm);
         break;
       case Op::kFmlaV:
         if (use_cache) {
@@ -1379,15 +1384,17 @@ void LiteTranslator::AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args)
         break;
     }
 
-    // Check if any output lane is NaN (v3 != v3 -> mask nonzero) and fall back
+    // Check if any output lane is NaN (vout != vout -> mask nonzero) and fall back
     // to interpreter for bit-exact ARM NaN payload propagation and FPSR.IOC.
-    as_.VmfneVV(as_.v0, as_.v3, as_.v3);
+    as_.VmfneVV(as_.v0, vout, vout);
     as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
     as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
     as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
 
     if (use_cache) {
-      as_.VmvVV(vd_cached, as_.v3);
+      if (!direct_vd) {
+        as_.VmvVV(vd_cached, as_.v3);
+      }
       vreg_cache_.MarkDirty(args.rd);
     } else {
       EmitStoreVReg(&as_, as_.v3, args.rd, lane_size, args.q);
@@ -2318,9 +2325,14 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
     EmitLoadVReg(&as_, as_.v1, args.rn, lane_size);
   }
 
+  const bool direct_vd =
+      use_cache && args.opcode == Op::kFmul && args.rd != args.rn &&
+      (scalar_fp_from_cache || args.rd != args.rm);
+  const Asm::VRegister vout = direct_vd ? vd_cached : as_.v3;
+
   switch (args.opcode) {
     case Op::kFmul:
-      as_.VfmulVF(as_.v3, vn, scalar_fp);
+      as_.VfmulVF(vout, vn, scalar_fp);
       break;
     case Op::kFmla:
       if (use_cache) {
@@ -2343,7 +2355,7 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
   }
 
   // NaN guard: fall back to interpreter for bit-exact ARM NaN payloads and FPSR.IOC.
-  as_.VmfneVV(as_.v0, as_.v3, as_.v3);
+  as_.VmfneVV(as_.v0, vout, vout);
   as_.VmvXS(Rv64RegisterCache::kScratchReg, as_.v0);
   as_.Andi(Rv64RegisterCache::kScratchReg, Rv64RegisterCache::kScratchReg, (1 << vl) - 1);
   as_.Bnez(Rv64RegisterCache::kScratchReg, *slow);
@@ -2352,7 +2364,9 @@ void LiteTranslator::AdvSimdVecXIndexedElement(const Decoder::AdvSimdVecXIdxArgs
     freg_cache_.InvalidateReg(args.rd);
   }
   if (use_cache) {
-    as_.VmvVV(vd_cached, as_.v3);
+    if (!direct_vd) {
+      as_.VmvVV(vd_cached, as_.v3);
+    }
     vreg_cache_.MarkDirty(args.rd);
   } else {
     EmitStoreVReg(&as_, as_.v3, args.rd, lane_size, args.q);

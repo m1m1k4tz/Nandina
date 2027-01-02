@@ -52,6 +52,20 @@ void HandleFatalSignal(int sig, siginfo_t* info, void* context) {
 #if defined(__ANDROID__)
   {
     auto* uc = static_cast<ucontext_t*>(context);
+#if defined(__riscv) && (__riscv_xlen == 64)
+    unsigned long host_pc =
+        uc ? static_cast<unsigned long>(uc->uc_mcontext.__gregs[REG_PC]) : 0;
+    unsigned long host_sp =
+        uc ? static_cast<unsigned long>(uc->uc_mcontext.__gregs[REG_SP]) : 0;
+    unsigned long host_fp =
+        uc ? static_cast<unsigned long>(uc->uc_mcontext.__gregs[REG_S0]) : 0;
+    __android_log_print(
+        ANDROID_LOG_ERROR, "berberis",
+        "HandleFatalSignal: sig=%d si_addr=%p si_code=%d host_pc=0x%lx "
+        "host_sp=0x%lx host_fp=0x%lx",
+        sig, info ? info->si_addr : nullptr, info ? info->si_code : 0,
+        host_pc, host_sp, host_fp);
+#elif defined(__x86_64__)
     unsigned long host_rip =
         uc ? static_cast<unsigned long>(uc->uc_mcontext.gregs[REG_RIP]) : 0;
     unsigned long host_rsp =
@@ -64,6 +78,7 @@ void HandleFatalSignal(int sig, siginfo_t* info, void* context) {
         "host_rsp=0x%lx host_rbp=0x%lx",
         sig, info ? info->si_addr : nullptr, info ? info->si_code : 0,
         host_rip, host_rsp, host_rbp);
+#endif
   }
 #endif
   // endregion

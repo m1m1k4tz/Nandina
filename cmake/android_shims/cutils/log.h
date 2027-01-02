@@ -21,6 +21,10 @@
 #include <cstdio>
 #include <cstdlib>
 
+#if defined(__BIONIC__)
+#include <android/log.h>
+#define android_printLog(prio, tag, ...) __android_log_print((prio), (tag), __VA_ARGS__)
+#else
 enum android_LogPriority {
   ANDROID_LOG_UNKNOWN = 0,
   ANDROID_LOG_DEFAULT,
@@ -33,10 +37,6 @@ enum android_LogPriority {
   ANDROID_LOG_SILENT,
 };
 
-#ifndef LOG_TAG
-#define LOG_TAG nullptr
-#endif
-
 inline int android_printLog(int prio, const char* tag, const char* fmt, ...) {
   if (prio >= ANDROID_LOG_WARN) {
     std::fprintf(stderr, "[%s] ", tag ? tag : "nandina");
@@ -48,6 +48,11 @@ inline int android_printLog(int prio, const char* tag, const char* fmt, ...) {
   }
   return 0;
 }
+#endif
+
+#ifndef LOG_TAG
+#define LOG_TAG nullptr
+#endif
 
 #ifndef LOG_PRI
 #define LOG_PRI(priority, tag, ...) android_printLog(priority, tag, __VA_ARGS__)
