@@ -19,6 +19,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -31,6 +32,7 @@
 #include <vector>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/boot_profiler.h"
 #include "berberis/base/checks.h"
 #include "berberis/device_arch_info/riscv64/capabilities.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -222,40 +224,52 @@ bool WriteAll(int fd, const void* data, size_t size) {
   return true;
 }
 
-bool ReadFileExact(const std::string& path, std::vector<uint8_t>* out) {
-  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    return false;
-  }
-  struct stat st {};
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-      static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
-    close(fd);
-    return false;
-  }
-  const size_t size = static_cast<size_t>(st.st_size);
-  out->resize(size);
-  size_t total = 0;
-  while (total < size) {
-    ssize_t n = read(fd, out->data() + total, size - total);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
+class ScopedMappedFile {
+ public:
+  ScopedMappedFile() = default;
+  ~ScopedMappedFile() { Reset(); }
+
+  ScopedMappedFile(const ScopedMappedFile&) = delete;
+  ScopedMappedFile& operator=(const ScopedMappedFile&) = delete;
+
+  bool OpenReadOnly(const std::string& path) {
+    Reset();
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      return false;
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
       close(fd);
       return false;
     }
-    if (n == 0) {
-      break;
+    const size_t size = static_cast<size_t>(st.st_size);
+    void* addr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (addr == MAP_FAILED) {
+      return false;
     }
-    total += static_cast<size_t>(n);
+    data_ = static_cast<const uint8_t*>(addr);
+    size_ = size;
+    return true;
   }
-  close(fd);
-  if (total != size) {
-    return false;
+
+  void Reset() {
+    if (data_ != nullptr && size_ > 0) {
+      munmap(const_cast<uint8_t*>(data_), size_);
+    }
+    data_ = nullptr;
+    size_ = 0;
   }
-  return true;
-}
+
+  [[nodiscard]] const uint8_t* data() const { return data_; }
+  [[nodiscard]] size_t size() const { return size_; }
+
+ private:
+  const uint8_t* data_ = nullptr;
+  size_t size_ = 0;
+};
 
 bool ResolveHostSymbol(DiskRelocSymbol sym, uint64_t* out_addr) {
   switch (sym) {
@@ -384,6 +398,11 @@ void DiskTranslationCache::ReloadConfigLocked() {
     return;
   }
   const char* dir = std::getenv("NANDINA_CACHE_DIR");
+#if defined(__BIONIC__)
+  if (dir == nullptr || dir[0] == '\0') {
+    dir = kDefaultAndroidCacheDir;
+  }
+#endif
   if (dir == nullptr || dir[0] == '\0') {
     return;
   }
@@ -421,6 +440,7 @@ DiskTranslationCache::Stats DiskTranslationCache::GetStats() const {
       .invalidations = invalidations_.load(std::memory_order_relaxed),
       .tier2_hits = tier2_hits_.load(std::memory_order_relaxed),
       .tier2_stores = tier2_stores_.load(std::memory_order_relaxed),
+      .mmap_restores = mmap_restores_.load(std::memory_order_relaxed),
   };
 }
 
@@ -432,6 +452,7 @@ void DiskTranslationCache::ResetStatsForTesting() {
   invalidations_.store(0, std::memory_order_relaxed);
   tier2_hits_.store(0, std::memory_order_relaxed);
   tier2_stores_.store(0, std::memory_order_relaxed);
+  mmap_restores_.store(0, std::memory_order_relaxed);
 }
 
 bool DiskTranslationCache::TryReadElfBuildId(const std::string& path,
@@ -730,8 +751,8 @@ bool DiskTranslationCache::TryLoadTier(GuestAddr start_pc,
     path = BuildEntryPathLocked(key);
   }
 
-  std::vector<uint8_t> raw;
-  if (!ReadFileExact(path, &raw)) {
+  ScopedMappedFile mapped;
+  if (!mapped.OpenReadOnly(path)) {
     if (!is_tier2) {
       misses_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -743,12 +764,12 @@ bool DiskTranslationCache::TryLoadTier(GuestAddr start_pc,
     return false;
   };
 
-  if (raw.size() < sizeof(DiskCacheHeader)) {
+  if (mapped.size() < sizeof(DiskCacheHeader)) {
     return reject();
   }
 
   DiskCacheHeader hdr {};
-  std::memcpy(&hdr, raw.data(), sizeof(hdr));
+  std::memcpy(&hdr, mapped.data(), sizeof(hdr));
   if (std::memcmp(hdr.magic, kDiskCacheMagic, sizeof(kDiskCacheMagic)) != 0 ||
       hdr.abi_version != key.abi_version ||
       hdr.rva23_caps_mask != key.rva23_caps_mask ||
@@ -774,11 +795,11 @@ bool DiskTranslationCache::TryLoadTier(GuestAddr start_pc,
 
   const size_t expected_size =
       sizeof(DiskCacheHeader) + static_cast<size_t>(hdr.code_size) + relocs_bytes + recoveries_bytes;
-  if (raw.size() != expected_size) {
+  if (mapped.size() != expected_size) {
     return reject();
   }
 
-  const uint8_t* code_ptr = raw.data() + sizeof(DiskCacheHeader);
+  const uint8_t* code_ptr = mapped.data() + sizeof(DiskCacheHeader);
   const auto* relocs_ptr =
       reinterpret_cast<const DiskCacheRelocEntry*>(code_ptr + hdr.code_size);
   const auto* recoveries_ptr =
@@ -882,6 +903,8 @@ bool DiskTranslationCache::TryLoadTier(GuestAddr start_pc,
     TrackEntryLocked(start_pc, hdr.guest_size, path);
   }
   hits_.fetch_add(1, std::memory_order_relaxed);
+  mmap_restores_.fetch_add(1, std::memory_order_relaxed);
+  BootProfiler::GetInstance()->AddDiskCacheHit(/*mmap_restored=*/true);
   if (is_tier2) {
     tier2_hits_.fetch_add(1, std::memory_order_relaxed);
   }

@@ -127,6 +127,7 @@ set(NANDINA_CORE_SRCS
   assembler/machine_code.cc
 
   # base
+  base/boot_profiler.cc
   base/config_globals.cc
   base/exec_region.cc
   base/format_buffer.cc
@@ -619,6 +620,7 @@ if(EXISTS "${NANDINA_GTEST_DIR}/CMakeLists.txt")
     tests/nandina_phase6_disk_cache_test.cc
     tests/nandina_pr3_tso_tier2_pgo_test.cc
     tests/nandina_pr4_smc_deopt_vla_hooks_test.cc
+    tests/nandina_boot_optimizations_test.cc
     assembler/rv64_assembler_test.cc
     lite_translator/arm64_to_riscv64/lite_translator_arm64_to_riscv64_lockstep_test.cc
     guest_state/arm64/get_cpu_state_test.cc

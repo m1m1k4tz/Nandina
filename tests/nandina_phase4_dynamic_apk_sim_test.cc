@@ -468,6 +468,11 @@ TEST(NandinaPhase4DynamicApkSimTest, LoadsArm64SharedLibraryRunsJniOnLoadNeonAnd
 
   // 4. Execute registered 128-bit NEON vector math method (verified under both
   //    NANDINA_RVV=1 and NANDINA_RVV=0 in CI).
+  struct ScopedJitThreshold {
+    ScopedJitThreshold() { SetJitThresholdOverrideForTesting(0); }
+    ~ScopedJitThreshold() { SetJitThresholdOverrideForTesting(-1); }
+  } jit_threshold_guard;
+
   using NeonMethodFn = jint (*)(JNIEnv*, jobject, jint, jfloat);
   auto neon_fn = reinterpret_cast<NeonMethodFn>(g_apk_ctx.neon_trampoline);
 

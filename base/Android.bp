@@ -49,6 +49,7 @@ cc_library_static {
     defaults: ["berberis_all_hosts_defaults"],
     host_supported: true,
     srcs: [
+        "boot_profiler.cc",
         "config_globals.cc",
         "exec_region.cc",
         "format_buffer.cc",

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/device_arch_info/riscv64/capabilities.h"
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -357,6 +358,10 @@ TEST(NandinaPr3TsoTier2PgoTest, HybridSsdtsoVsRvwmoPrivateStackAndEscapeFsm) {
 
 TEST(NandinaPr3TsoTier2PgoTest, MultithreadedConcurrentTier2AtomicHotSwap) {
   InitBerberis();
+  struct ScopedJitThreshold {
+    ScopedJitThreshold() { SetJitThresholdOverrideForTesting(0); }
+    ~ScopedJitThreshold() { SetJitThresholdOverrideForTesting(-1); }
+  } jit_threshold_guard;
 
   void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -440,6 +445,10 @@ TEST(NandinaPr3TsoTier2PgoTest, MultithreadedConcurrentTier2AtomicHotSwap) {
 
 TEST(NandinaPr3TsoTier2PgoTest, PersistentPgoDiskCacheElfBuildIdAndCapabilityMismatch) {
   InitBerberis();
+  struct ScopedJitThreshold {
+    ScopedJitThreshold() { SetJitThresholdOverrideForTesting(0); }
+    ~ScopedJitThreshold() { SetJitThresholdOverrideForTesting(-1); }
+  } jit_threshold_guard;
 
   ScopedTempDir tmp;
   ASSERT_FALSE(tmp.path().empty());

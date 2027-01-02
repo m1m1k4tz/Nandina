@@ -24,6 +24,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/jni/jni_trampolines.h"
@@ -391,6 +392,12 @@ TEST(NandinaPhase3NativeBridgeTest, ShadowJniEnvIsolationAndEndToEndLiteTranslat
   const jint arg_a = 42;
   const jdouble arg_b = 3.5;
   const jint expected_result = JNI_VERSION_1_6 + (arg_a * 10 + static_cast<jint>(arg_b * 4.0));
+
+  // Force immediate translation so this single-call test asserts DynaRec output.
+  struct ScopedJitThreshold {
+    ScopedJitThreshold() { SetJitThresholdOverrideForTesting(0); }
+    ~ScopedJitThreshold() { SetJitThresholdOverrideForTesting(-1); }
+  } jit_threshold_guard;
 
   jint actual_result = compute_fn(&ctx.host_env, ctx.expected_thiz, arg_a, arg_b);
   EXPECT_EQ(actual_result, expected_result);

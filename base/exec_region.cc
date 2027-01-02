@@ -31,7 +31,7 @@ void ExecRegion::Write(const uint8_t* dst, const void* src, size_t size) {
 }
 
 void ExecRegion::Detach() {
-  if (write_ != nullptr) {
+  if (write_ != nullptr && size_ > 0) {
     MunmapOrDie(write_, size_);
   }
   write_ = nullptr;
@@ -39,7 +39,11 @@ void ExecRegion::Detach() {
 
 void ExecRegion::Free() {
   Detach();
-  MunmapOrDie(exec_, size_);
+  if (exec_ != nullptr && size_ > 0) {
+    MunmapOrDie(exec_, size_);
+  }
+  exec_ = nullptr;
+  size_ = 0;
 }
 
 }  // namespace berberis

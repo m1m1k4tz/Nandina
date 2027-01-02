@@ -16,6 +16,7 @@
 
 #include "berberis/runtime/execute_guest.h"
 
+#include "berberis/base/boot_profiler.h"
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
 #include "berberis/base/tracing.h"
@@ -70,7 +71,10 @@ void ExecuteGuest(ThreadState* state) {
     SyncShadowReturnStack(state);
 
     // ATTENTION: this should be the only place to run translated code!
-    berberis_RunGeneratedCode(state, AsHostCode(code));
+    {
+      ScopedBootTimer exec_timer(BootProfiler::Metric::kBlockExec);
+      berberis_RunGeneratedCode(state, AsHostCode(code));
+    }
 
 #if defined(__riscv) && (__riscv_xlen == 64) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
     GuestAddr smc_fault_page = 0;

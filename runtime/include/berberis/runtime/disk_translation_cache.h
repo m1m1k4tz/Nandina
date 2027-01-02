@@ -42,6 +42,7 @@ namespace berberis {
 class DiskTranslationCache {
  public:
   static constexpr uint32_t kNandinaDiskCacheAbiVersion = 0x00030002u;
+  static constexpr const char* kDefaultAndroidCacheDir = "/data/misc/nandina/cache";
 
   struct Stats {
     uint64_t hits = 0;
@@ -51,6 +52,7 @@ class DiskTranslationCache {
     uint64_t invalidations = 0;
     uint64_t tier2_hits = 0;
     uint64_t tier2_stores = 0;
+    uint64_t mmap_restores = 0;
   };
 
   static DiskTranslationCache* GetInstance();
@@ -155,6 +157,7 @@ class DiskTranslationCache {
   std::atomic<uint64_t> invalidations_{0};
   std::atomic<uint64_t> tier2_hits_{0};
   std::atomic<uint64_t> tier2_stores_{0};
+  std::atomic<uint64_t> mmap_restores_{0};
 };
 
 }  // namespace berberis

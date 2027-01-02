@@ -52,6 +52,7 @@
 
 #include "berberis/base/algorithm.h"
 #include "berberis/base/bit_util.h"
+#include "berberis/base/boot_profiler.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/file.h"
 #include "berberis/base/strings.h"
@@ -223,6 +224,7 @@ void* NdktNativeBridge::LoadLibrary(const char* libpath,
   // routine from here, just before we load any app's native code.
   static bool init_finalized = FinalizeInit();
   UNUSED(init_finalized);
+  berberis::BootProfiler::GetInstance()->MaybeFlushOnBootCompleted();
 
   // region digitalis
   g_guest_load_error.Clear();
@@ -304,6 +306,7 @@ void* NdktNativeBridge::LoadGuestLibrary(const char* libpath,
     extinfo = &extinfo_holder;
   }
 
+  berberis::ScopedBootTimer elf_timer(berberis::BootProfiler::Metric::kElfLoad);
   return guest_loader_->DlOpenExt(libpath, flags, extinfo);
 }
 
@@ -319,6 +322,7 @@ bool NdktNativeBridge::IsHostHandle(void* handle) const {
 
 GuestAddr NdktNativeBridge::DlSym(void* handle, const char* name) {
   CHECK(!IsHostHandle(handle));
+  berberis::ScopedBootTimer sym_timer(berberis::BootProfiler::Metric::kSymbolBind);
   return guest_loader_->DlSym(handle, name);
 }
 
@@ -579,6 +583,7 @@ void SetAppPropertiesFromCodeCachePath(const char* private_dir) {
 bool native_bridge_initialize(const android::NativeBridgeRuntimeCallbacks* runtime_cbs,
                               const char* private_dir,
                               const char* instruction_set) {
+  berberis::ScopedBootTimer init_timer(berberis::BootProfiler::Metric::kInitialize);
   LOG_NB("native_bridge_initialize(runtime_callbacks=%p, private_dir='%s', app_isa='%s')",
          runtime_cbs,
          private_dir ? private_dir : "(null)",
@@ -638,6 +643,8 @@ void* native_bridge_getTrampolineWithJNICallType(void* handle,
                                                  const char* shorty,
                                                  uint32_t len,
                                                  enum android::JNICallType jni_call_type) {
+  berberis::ScopedBootTimer sym_timer(berberis::BootProfiler::Metric::kSymbolBind);
+  berberis::BootProfiler::GetInstance()->MaybeFlushOnBootCompleted();
   LOG_NB(
       "native_bridge_getTrampolineWithJNICallType(handle=%p, name='%s', shorty='%s', len=%d, "
       "jni_call_type=%d)",

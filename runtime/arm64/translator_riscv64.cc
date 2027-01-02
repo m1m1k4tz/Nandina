@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/boot_profiler.h"
 #include "berberis/base/checks.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -70,8 +71,34 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   SyncShadowReturnStack(state);
   GuestAddr pc = state->cpu.insn_addr;
   TranslationCache* cache = TranslationCache::GetInstance();
-  GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, 0);
+  BootProfiler* profiler = BootProfiler::GetInstance();
+  profiler->MaybeFlushOnBootCompleted();
+
+  const uint32_t jit_threshold = GetColdStartJitThreshold(profiler->IsBootCompleted());
+  GuestCodeEntry* entry = cache->AddAndLockForTranslation(pc, jit_threshold);
   if (!entry) {
+    // Below cold-start threshold: execute this basic block in the fast
+    // interpreter path so one-shot .init_array / JNI_OnLoad code avoids
+    // invoking the RV64 DynaRec compiler.
+    if (cache->GetHostCodePtr(pc)->load() == kEntryNotTranslated) {
+      profiler->AddColdInterpBlock();
+      ScopedBootTimer interp_timer(BootProfiler::Metric::kInterpExec);
+      constexpr int kMaxColdStraightLineInsns = 64;
+      for (int i = 0; i < kMaxColdStraightLineInsns; ++i) {
+        const GuestAddr cur_pc = state->cpu.insn_addr;
+        if (cur_pc == 0 || ArePendingSignalsPresent(*state)) {
+          break;
+        }
+        InterpretInsn(state);
+        const GuestAddr next_pc = state->cpu.insn_addr;
+        if (next_pc != cur_pc + 4) {
+          break;
+        }
+        if (cache->GetHostCodePtr(next_pc)->load() != kEntryNotTranslated) {
+          break;
+        }
+      }
+    }
     return;
   }
 
@@ -89,6 +116,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
     return;
   }
 
+  ScopedBootTimer compile_timer(BootProfiler::Metric::kDynarecCompile);
   MachineCode machine_code;
   LiteTranslateParams params;
   params.enable_reg_mapping = !IsConfigFlagSet(kDisableRegMap);
@@ -113,6 +141,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
       return;
     }
     guest_size = static_cast<uint32_t>(stop_pc - pc);
+    profiler->AddJitCompiledBlock();
     disk_cache->Store(pc, guest_size, params.enable_reg_mapping, params.allow_dispatch,
                       machine_code, /*is_tier2=*/false);
   }
@@ -135,6 +164,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
     ThreadState* state) {
+  ScopedBootTimer interp_timer(BootProfiler::Metric::kInterpExec);
   InterpretBatch(state, 500, TranslationCache::GetInstance());
 }
 

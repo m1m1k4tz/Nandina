@@ -20,6 +20,7 @@
 #include <sys/system_properties.h>
 #endif
 
+#include <atomic>
 #include <bitset>
 #include <cerrno>
 #include <cstdint>
@@ -272,6 +273,75 @@ uint32_t GetBigBlockMaxInsns() {
     }
   }
   return kDefaultMaxInsns;
+}
+
+namespace {
+std::atomic<int32_t> g_jit_threshold_override{-1};
+}  // namespace
+
+void SetJitThresholdOverrideForTesting(int32_t threshold) {
+  g_jit_threshold_override.store(threshold, std::memory_order_relaxed);
+}
+
+uint32_t GetColdStartJitThreshold(bool is_boot_completed) {
+  const int32_t ov = g_jit_threshold_override.load(std::memory_order_relaxed);
+  if (ov >= 0) {
+    return static_cast<uint32_t>(ov);
+  }
+  if (const char* env = getenv("NANDINA_JIT_THRESHOLD"); env != nullptr && env[0] != '\0') {
+    char* end_ptr = nullptr;
+    errno = 0;
+    unsigned long val = strtoul(env, &end_ptr, 10);
+    if (errno == 0 && end_ptr != env && *end_ptr == '\0') {
+      return static_cast<uint32_t>(val);
+    }
+  }
+#if defined(__BIONIC__)
+  char prop_val[PROP_VALUE_MAX] = {};
+  if (__system_property_get("persist.nandina.jit_threshold", prop_val) > 0) {
+    char* end_ptr = nullptr;
+    errno = 0;
+    unsigned long val = strtoul(prop_val, &end_ptr, 10);
+    if (errno == 0 && end_ptr != prop_val && *end_ptr == '\0') {
+      return static_cast<uint32_t>(val);
+    }
+  }
+#endif
+  // Default: keep cold one-shot .init_array / JNI_OnLoad blocks interpreted
+  // during Android boot (64), then lower to 16 once boot completes.
+  return is_boot_completed ? 16u : 64u;
+}
+
+size_t GetCodeArenaSizeBytes() {
+  constexpr size_t kDefaultArenaBytes = 4 * 1024 * 1024;
+  constexpr size_t kMinArenaBytes = 1 * 1024 * 1024;
+  constexpr size_t kMaxArenaBytes = 64 * 1024 * 1024;
+  if (const char* env = getenv("NANDINA_CODE_ARENA_MB"); env != nullptr && env[0] != '\0') {
+    char* end_ptr = nullptr;
+    errno = 0;
+    unsigned long mb = strtoul(env, &end_ptr, 10);
+    if (errno == 0 && end_ptr != env && *end_ptr == '\0' && mb >= 1) {
+      size_t bytes = static_cast<size_t>(mb) * 1024 * 1024;
+      if (bytes < kMinArenaBytes) return kMinArenaBytes;
+      if (bytes > kMaxArenaBytes) return kMaxArenaBytes;
+      return bytes;
+    }
+  }
+#if defined(__BIONIC__)
+  char prop_val[PROP_VALUE_MAX] = {};
+  if (__system_property_get("persist.nandina.code_arena_mb", prop_val) > 0) {
+    char* end_ptr = nullptr;
+    errno = 0;
+    unsigned long mb = strtoul(prop_val, &end_ptr, 10);
+    if (errno == 0 && end_ptr != prop_val && *end_ptr == '\0' && mb >= 1) {
+      size_t bytes = static_cast<size_t>(mb) * 1024 * 1024;
+      if (bytes < kMinArenaBytes) return kMinArenaBytes;
+      if (bytes > kMaxArenaBytes) return kMaxArenaBytes;
+      return bytes;
+    }
+  }
+#endif
+  return kDefaultArenaBytes;
 }
 
 }  // namespace berberis

@@ -21,6 +21,7 @@
 #include <unistd.h>
 // endregion
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <type_traits>
@@ -28,6 +29,7 @@
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/arena_alloc.h"
 #include "berberis/base/bit_util.h"
+#include "berberis/base/boot_profiler.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/exec_region.h"
 #include "berberis/base/tracing.h"
@@ -45,9 +47,11 @@ namespace berberis {
 template <typename ExecRegionFactory>
 class CodePool {
  public:
+  // Lazy initialization: defer dual-mapped memfd arena allocation until the
+  // first code installation so NativeBridge::initialize stays lightweight when
+  // no ARM64 guest code has been translated yet.
   CodePool()
-      : exec_(ExecRegionFactory::Create(ExecRegionFactory::kExecRegionSize)),
-        current_address_{exec_.begin()},
+      : current_address_{nullptr},
         detached_size_{0},
         // region digitalis
         owner_pid_{getpid()} {};
@@ -91,6 +95,11 @@ class CodePool {
     // 16-bytes alignment for branch targets recommended by Intel.
     // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
     // lite-translated regions.
+    if (current_address_ == nullptr) {
+      if (!TryResetExecRegion(size)) {
+        return kNullHostCodeAddr;
+      }
+    }
     current_address_ = AlignUp(current_address_, 64);
 
     // Note that pointer arithmetic on nullptr is undefined behavior.
@@ -129,11 +138,17 @@ class CodePool {
     return 0;
   }
 
-  void ResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
+  void ResetExecRegion(size_t size = 0) {
+    const size_t base_arena =
+        std::max<size_t>(ExecRegionFactory::kExecRegionSize, GetCodeArenaSizeBytes());
+    const size_t want = std::max<size_t>(size, base_arena);
     detached_size_ += exec_.size();
     exec_.Detach();
-    exec_ = ExecRegionFactory::Create(std::max(size, ExecRegionFactory::kExecRegionSize));
+    exec_ = ExecRegionFactory::Create(want);
     current_address_ = exec_.begin();
+    if (exec_.begin() != nullptr) {
+      BootProfiler::GetInstance()->AddMemfdArenaAlloc();
+    }
   }
 
   // region digitalis
@@ -147,8 +162,10 @@ class CodePool {
   template <typename F>
   struct HasTryCreate<F, std::void_t<decltype(F::TryCreate(std::size_t{}))>> : std::true_type {};
 
-  [[nodiscard]] bool TryResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {
-    const uint32_t want = std::max(size, ExecRegionFactory::kExecRegionSize);
+  [[nodiscard]] bool TryResetExecRegion(size_t size = 0) {
+    const size_t base_arena =
+        std::max<size_t>(ExecRegionFactory::kExecRegionSize, GetCodeArenaSizeBytes());
+    const size_t want = std::max<size_t>(size, base_arena);
     ExecRegion fresh;
     if constexpr (HasTryCreate<ExecRegionFactory>::value) {
       fresh = ExecRegionFactory::TryCreate(want);
@@ -162,11 +179,22 @@ class CodePool {
     exec_.Detach();
     exec_ = std::move(fresh);
     current_address_ = exec_.begin();
+    BootProfiler::GetInstance()->AddMemfdArenaAlloc();
     return true;
   }
   // endregion
 
-  size_t GetTotalSize() const { return detached_size_ + (current_address_ - exec_.begin()); }
+  size_t GetTotalSize() const {
+    if (current_address_ == nullptr) {
+      return detached_size_;
+    }
+    return detached_size_ + (current_address_ - exec_.begin());
+  }
+
+  bool IsArenaAllocated() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return exec_.begin() != nullptr;
+  }
 
  private:
   ExecRegion exec_;

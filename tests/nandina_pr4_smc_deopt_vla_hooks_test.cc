@@ -25,6 +25,7 @@
 #include <cstring>
 #include <vector>
 
+#include "berberis/base/config_globals.h"
 #include "berberis/device_arch_info/riscv64/capabilities.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
@@ -140,6 +141,11 @@ TEST(NandinaPr4SmcDeoptVlaHooksTest, SpeculativeSmcWriteFaultDeoptReconstructsRe
   void* mem = mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   ASSERT_NE(mem, MAP_FAILED);
+
+  struct ScopedJitThreshold {
+    ScopedJitThreshold() { SetJitThresholdOverrideForTesting(0); }
+    ~ScopedJitThreshold() { SetJitThresholdOverrideForTesting(-1); }
+  } jit_threshold_guard;
 
   // Page 0: driver code. Page 1: self-modified JIT target page.
   auto* driver = reinterpret_cast<uint32_t*>(mem);

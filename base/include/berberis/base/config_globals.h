@@ -17,6 +17,7 @@
 #ifndef BERBERIS_BASE_CONFIG_GLOBALS_H_
 #define BERBERIS_BASE_CONFIG_GLOBALS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -95,6 +96,9 @@ enum ConfigFlag {
 [[nodiscard]] bool IsConfigFlagSet(ConfigFlag flag);
 [[nodiscard]] bool IsAggressiveFlagElisionEnabled();
 [[nodiscard]] uint32_t GetBigBlockMaxInsns();
+[[nodiscard]] uint32_t GetColdStartJitThreshold(bool is_boot_completed);
+void SetJitThresholdOverrideForTesting(int32_t threshold);  // -1 clears override
+[[nodiscard]] size_t GetCodeArenaSizeBytes();
 
 }  // namespace berberis
 

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/base/host_rva23_caps.h"
 #include "berberis/guest_abi/function_wrappers.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -44,6 +45,11 @@ namespace berberis {
 namespace {
 
 bool g_disk_cache_test_init = false;
+
+struct ScopedJitThreshold {
+  ScopedJitThreshold() { SetJitThresholdOverrideForTesting(0); }
+  ~ScopedJitThreshold() { SetJitThresholdOverrideForTesting(-1); }
+};
 
 void EnsureBerberisInit() {
   if (!g_disk_cache_test_init) {
@@ -221,6 +227,7 @@ TEST(Phase6DiskCacheTest, ColdPopulateToWarmAslrShiftedReloadParity) {
   GuestMapShadow::GetInstance()->SetExecutable(pc_b, 4096);
 
   // Cold run at page_a: must miss disk cache, translate, and persist to disk.
+  ScopedJitThreshold jit_threshold_guard;
   auto fn_a = WrapGuestFunction(GuestType<uint64_t (*)(uint64_t, uint64_t)>(pc_a), "disk_fn_a");
   ASSERT_NE(fn_a, nullptr);
   const uint64_t expected_a =
@@ -285,6 +292,7 @@ TEST(Phase6DiskCacheTest, RejectsCorruptCacheFileAndFallsBackSafely) {
   GuestMapShadow::GetInstance()->SetExecutable(pc_a, 4096);
   GuestMapShadow::GetInstance()->SetExecutable(pc_b, 4096);
 
+  ScopedJitThreshold jit_threshold_guard;
   auto fn_a = WrapGuestFunction(GuestType<uint64_t (*)(uint64_t)>(pc_a), "corrupt_a");
   ASSERT_EQ(fn_a(10u), 87u);
 
@@ -345,6 +353,7 @@ TEST(Phase6DiskCacheTest, RejectsMismatchedRva23CapsHeaderAndTracksFlagChanges) 
     EXPECT_EQ(mask_off, 0u);
     path_rva23_off = disk_cache->ComputeEntryPathForTesting(pc, true, true);
 
+    ScopedJitThreshold jit_threshold_guard;
     auto fn = WrapGuestFunction(GuestType<uint64_t (*)(uint64_t)>(pc), "rva23_off_fn");
     EXPECT_EQ(fn(2u), 21u);
   }
@@ -411,6 +420,7 @@ TEST(Phase6DiskCacheTest, InvalidateGuestRangeUnlinksCachedEntry) {
   GuestAddr pc = ToGuestAddr(page);
   GuestMapShadow::GetInstance()->SetExecutable(pc, 4096);
 
+  ScopedJitThreshold jit_threshold_guard;
   auto fn1 = WrapGuestFunction(GuestType<uint64_t (*)(uint64_t)>(pc), "smc_inv_1");
   EXPECT_EQ(fn1(10u), 15u);
 

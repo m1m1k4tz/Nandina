@@ -1422,6 +1422,10 @@ TEST(LiteTranslatorRv64LockstepTest, ShadowBlRetRecursiveAndLongjmpUnwind) {
 
 TEST(LiteTranslatorRv64LockstepTest, IndirectPicMonomorphicAndBimorphicBlrLoops) {
   InitBerberis();
+  struct ScopedJitThreshold {
+    ScopedJitThreshold() { SetJitThresholdOverrideForTesting(0); }
+    ~ScopedJitThreshold() { SetJitThresholdOverrideForTesting(-1); }
+  } jit_threshold_guard;
 
   void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

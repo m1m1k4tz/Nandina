@@ -38,6 +38,7 @@
 #include <random>  // for old versions of GLIBC only (see below)
 
 #include "berberis/base/bit_util.h"
+#include "berberis/base/boot_profiler.h"
 #include "berberis/base/checks.h"
 
 namespace berberis {
@@ -385,7 +386,15 @@ void* MmapImpl(MmapImplArgs args) {
     return TryMmap32Bit(args);
 #endif
   }
-  return mmap(args.addr, args.size, args.prot, args.flags, args.fd, args.offset);
+  BootProfiler* profiler = BootProfiler::GetInstance();
+  const bool profile = profiler->IsEnabled();
+  const uint64_t t0 = profile ? BootProfiler::NowMicros() : 0;
+  void* res = mmap(args.addr, args.size, args.prot, args.flags, args.fd, args.offset);
+  if (profile) {
+    const uint64_t t1 = BootProfiler::NowMicros();
+    profiler->AddMmapCall(t1 >= t0 ? (t1 - t0) : 0);
+  }
+  return res;
 }
 
 void* MmapImplOrDie(MmapImplArgs args) {
@@ -428,7 +437,14 @@ void MunmapOrDie(void* ptr, size_t size) {
 }
 
 void MprotectOrDie(void* ptr, size_t size, int prot) {
+  BootProfiler* profiler = BootProfiler::GetInstance();
+  const bool profile = profiler->IsEnabled();
+  const uint64_t t0 = profile ? BootProfiler::NowMicros() : 0;
   int res = mprotect(ptr, size, prot);
+  if (profile) {
+    const uint64_t t1 = BootProfiler::NowMicros();
+    profiler->AddMprotectCall(t1 >= t0 ? (t1 - t0) : 0);
+  }
   CHECK_EQ(res, 0);
 }
 
