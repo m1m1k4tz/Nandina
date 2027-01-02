@@ -268,6 +268,7 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
   extra_consumed_bytes_ = 0;
   hint_dst_reg_ = 31;
   next_insn_is_bcond_ = false;
+  bool flag_free_alu = false;
   if (params_.enable_reg_mapping) {
     uint32_t insn = 0;
     std::memcpy(&insn, ToHostAddr<const void>(pc), sizeof(insn));
@@ -278,6 +279,9 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
           (insn & 0x3f00'0000u) == 0x0b00'0000u ||  // Add/Sub shifted reg (S=0)
           (insn & 0x7fa0'0000u) == 0x1380'0000u) {  // EXTR
         hint_dst_reg_ = rd;
+        // Strictly flag-free subset (exclude ANDS/BICS where opc == 3).
+        flag_free_alu = !((insn & 0x1f00'0000u) == 0x0a00'0000u &&
+                          ((insn >> 29) & 3u) == 3u);
       }
     }
     if ((insn & 0x5f20'fc00u) == 0x1e20'2000u && pc + 8 <= params_.end_pc &&
@@ -288,6 +292,15 @@ void LiteTranslator::StartInstruction(GuestAddr pc,
         next_insn_is_bcond_ = true;
       }
     }
+  }
+  // Allow borrowing s9/s10 for 16-slot GPR caching only during flag-free ALU
+  // sequences while lazy_flag_op_ == kNone (s8 == 0). Flush immediately before
+  // any other instruction so lazy NZCV evaluation never aliases s9/s10.
+  if (flag_free_alu && lazy_flag_op_ == Rv64LazyFlagOp::kNone &&
+      !pending_cmp_.valid && !pending_fp_cmp_.valid) {
+    reg_cache_.SetAllowFlagSlots(true);
+  } else {
+    reg_cache_.FlushAndDisableFlagSlots();
   }
   reg_cache_.ResetTemps();
 }

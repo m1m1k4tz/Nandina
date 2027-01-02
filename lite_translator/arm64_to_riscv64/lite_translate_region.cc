@@ -575,7 +575,7 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
         }
       }
       if (mask != 0 &&
-          static_cast<size_t>(__builtin_popcount(mask)) <= Rv64RegisterCache::kNumCacheRegs) {
+          static_cast<size_t>(__builtin_popcount(mask)) <= Rv64RegisterCache::kBaseCacheRegs) {
         loop_preload_gpr_mask = mask;
       }
     }

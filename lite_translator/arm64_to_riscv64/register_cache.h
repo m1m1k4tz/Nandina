@@ -54,7 +54,8 @@ class Rv64RegisterCache {
   static constexpr uint8_t kGuestSpIndex = 31;
   static constexpr uint8_t kNumGuestSlots = 32;  // 0..30 = X0..X30, 31 = SP
   static constexpr size_t kNumTempRegs = 6;
-  static constexpr size_t kNumCacheRegs = 14;
+  static constexpr size_t kBaseCacheRegs = 14;
+  static constexpr size_t kNumCacheRegs = 16;  // 14 base + 2 flag-idle (s9, s10)
 
   struct SavedEntry {
     uint8_t guest_idx;
@@ -253,6 +254,34 @@ class Rv64RegisterCache {
     InvalidateAll();
   }
 
+  void SetAllowFlagSlots(bool allow) {
+    if (!allow) {
+      FlushAndDisableFlagSlots();
+    } else {
+      allow_flag_regs_ = true;
+    }
+  }
+
+  // Flushes and invalidates the 2 flag-idle cache slots (s9, s10) so lazy NZCV
+  // evaluation can safely use kLazyFlagLhsReg / kLazyFlagRhsReg.
+  void FlushAndDisableFlagSlots() {
+    if (enable_reg_mapping_) {
+      for (size_t i = kBaseCacheRegs; i < kNumCacheRegs; ++i) {
+        if (entries_[i].guest_idx != kInvalidGuest) {
+          if (entries_[i].dirty) {
+            as_->Sd(kCacheRegs[i],
+                    {.base = kStateReg, .disp = GuestSlotOffset(entries_[i].guest_idx)});
+          }
+          entries_[i].guest_idx = kInvalidGuest;
+          entries_[i].dirty = false;
+          entries_[i].zext32 = false;
+          entries_[i].last_use = 0;
+        }
+      }
+    }
+    allow_flag_regs_ = false;
+  }
+
   void InvalidateAll() {
     for (size_t i = 0; i < kNumCacheRegs; ++i) {
       entries_[i].guest_idx = kInvalidGuest;
@@ -366,11 +395,12 @@ class Rv64RegisterCache {
 
   static constexpr std::array<HostReg, kNumCacheRegs> kCacheRegs = {
       Asm::a0, Asm::a1, Asm::a2, Asm::a3, Asm::a4, Asm::a5, Asm::a6, Asm::a7,
-      Asm::s2, Asm::s3, Asm::s4, Asm::s5, Asm::s6, Asm::s7,
+      Asm::s2, Asm::s3, Asm::s4, Asm::s5, Asm::s6, Asm::s7, Asm::s9, Asm::s10,
   };
 
   void ResetState() {
     temp_in_use_mask_ = 0;
+    allow_flag_regs_ = false;
     InvalidateAll();
   }
 
@@ -384,24 +414,23 @@ class Rv64RegisterCache {
   }
 
   int AllocCacheSlot() {
+    const size_t limit = allow_flag_regs_ ? kNumCacheRegs : kBaseCacheRegs;
     // Prefer an empty slot first.
-    for (size_t i = 0; i < kNumCacheRegs; ++i) {
+    for (size_t i = 0; i < limit; ++i) {
       if (entries_[i].guest_idx == kInvalidGuest) {
         return static_cast<int>(i);
       }
     }
     // Evict a victim slot, spilling if dirty.
-    // Normal mode uses pure LRU (optimal for working sets <= kNumCacheRegs).
+    // Normal mode uses pure LRU (optimal for working sets <= limit).
     // When repeated evictions indicate a cyclic working set slightly larger than
-    // kNumCacheRegs (e.g. ChaCha20's 16 live words on 14 slots), pure LRU has a
-    // 0% hit rate; switch to MRU-minus-4 (never evicting the 4 most-recently-used
-    // operands that may be in flight for the current instruction).
+    // limit (e.g. ChaCha20's 16 live words + counter), switch to MRU-minus-4.
     ++eviction_count_;
     size_t victim = 0;
     if (eviction_count_ >= 8 && clock_ > 4) {
       uint32_t max_safe_use = 0;
       bool found = false;
-      for (size_t i = 0; i < kNumCacheRegs; ++i) {
+      for (size_t i = 0; i < limit; ++i) {
         if (entries_[i].last_use + 4 <= clock_) {
           if (!found || entries_[i].last_use > max_safe_use) {
             max_safe_use = entries_[i].last_use;
@@ -412,7 +441,7 @@ class Rv64RegisterCache {
       }
       if (!found) {
         uint32_t best_use = entries_[0].last_use;
-        for (size_t i = 1; i < kNumCacheRegs; ++i) {
+        for (size_t i = 1; i < limit; ++i) {
           if (entries_[i].last_use < best_use) {
             best_use = entries_[i].last_use;
             victim = i;
@@ -421,7 +450,7 @@ class Rv64RegisterCache {
       }
     } else {
       uint32_t best_use = entries_[0].last_use;
-      for (size_t i = 1; i < kNumCacheRegs; ++i) {
+      for (size_t i = 1; i < limit; ++i) {
         if (entries_[i].last_use < best_use) {
           best_use = entries_[i].last_use;
           victim = i;
@@ -441,6 +470,7 @@ class Rv64RegisterCache {
 
   Asm* as_;
   bool enable_reg_mapping_;
+  bool allow_flag_regs_ = false;
   uint32_t temp_in_use_mask_ = 0;
   uint32_t temp_zext32_mask_ = 0;
   uint32_t clock_ = 0;
